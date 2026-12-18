@@ -36,7 +36,7 @@ here solely as the index->absolute-path join table, which is what it is for.
 
 Usage:
     dwoid_completeness.py --binary <artifact> --trace <stderr log> --unit root
-        [--dwarfdump llvm-dwarfdump-21] [--json <path>]
+        [--dwarfdump llvm-dwarfdump-22] [--json <path>]
 
 Exit codes: 0 = artifact-only empty (pass) · 1 = artifact-only non-empty
 (omission found) · 2 = a named refusal.
@@ -286,7 +286,7 @@ def main():
     ap.add_argument('--binary', required=True)
     ap.add_argument('--trace', required=True)
     ap.add_argument('--unit', required=True, help='DW_AT_name of the PROGRAM CU')
-    ap.add_argument('--dwarfdump', default='llvm-dwarfdump-21')
+    ap.add_argument('--dwarfdump', default='llvm-dwarfdump-22')
     ap.add_argument('--json')
     ap.add_argument('--drop-path', metavar='SUBSTR',
                     help="COMPARATOR NEGATIVE CONTROL ONLY. Delete every folded path "

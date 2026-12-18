@@ -11,7 +11,8 @@ Usage:
     python3 partner_tools/const_signature_oracle.py --zig <compiler> --out <dir>
 
 The compiler must be built with `-Dlog` (otherwise `--debug-log` is inert and
-every set comes back empty, which this script reports as UNKNOWN, not as pass).
+even one empty trace makes the comparison UNKNOWN and fails the run).
+Pass --zig-lib-dir lib explicitly to work on a development tree.
 """
 
 from __future__ import annotations
@@ -36,14 +37,14 @@ RUNS = {
 }
 
 
-def compile_one(zig: pathlib.Path, out: pathlib.Path, name: str) -> tuple[int, set[str]]:
+def compile_one(zig: pathlib.Path, out: pathlib.Path, name: str, *, lib: pathlib.Path | None = None) -> tuple[int, set[str]]:
     """Compile one fixture in its own process; return (exit code, signature set)."""
     source, target = RUNS[name]
     log_path = out / f"log_{name}.txt"
     cmd = [
         str(zig), "build-obj",
-        "--zig-lib-dir", str(REPO / "lib"),
-        "-fno-llvm", "-fno-lld", "-ODebug",
+        *(["--zig-lib-dir", str(lib)] if lib is not None else []),
+        "-fno-llvm", "-fno-lld", "-Odebug",
         "-target", target,
         "--debug-log", "const_pool",
         "-femit-bin=" + str(out / f"{name}.o"),
@@ -58,13 +59,14 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--zig", required=True, type=pathlib.Path)
     parser.add_argument("--out", required=True, type=pathlib.Path)
+    parser.add_argument("--zig-lib-dir", type=pathlib.Path, help="Override compiler library discovery")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
     codes: dict[str, int] = {}
     sets: dict[str, set[str]] = {}
     for name in RUNS:
-        codes[name], sets[name] = compile_one(args.zig, args.out, name)
+        codes[name], sets[name] = compile_one(args.zig, args.out, name, lib=args.zig_lib_dir)
         print(f"{name:8s} exit={codes[name]} signatures={len(sets[name])}")
 
     checks: list[tuple[str, bool | None, str]] = []
@@ -73,11 +75,11 @@ def main() -> int:
     checks.append(("every fixture compiles without a collision refusal",
                    not crashed, f"nonzero exits: {crashed or None}"))
 
-    if not any(sets.values()):
-        # An absent instrument reports UNKNOWN, never a pass.
-        checks.append(("instrument present (compiler built with -Dlog)", None,
-                       "no signature lines in any log"))
-        shared = set()
+    missing = [name for name, values in sets.items() if not values]
+    if missing:
+        # An empty control would make a set difference look meaningful.
+        checks.append(("instrument present in each process (compiler built with -Dlog)", None,
+                       "no signature rows for " + ", ".join(missing)))
     else:
         shared = (sets["a"] & sets["b"]) - sets["c_elem"] - sets["d_len"]
         checks.append(("a and b share a signature that neither control has",
