@@ -3,17 +3,17 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>What changes: cgm-zig patches and what was measured</title>
-<meta name="description" content="Each cgm-zig patch on Zig 0.16.0 in plain words, with the measured result the repository records and what was not measured.">
+<title>Build checks and reports · cgm-zig</title>
+<meta name="description" content="Follow an import, see a timing report and explore the checks behind the 0.17.1 compiler release.">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" href="favicon.ico" sizes="any">
 <link rel="icon" type="image/png" sizes="32x32" href="img/favicon-32.png">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <meta property="og:type" content="website">
-<meta property="og:title" content="What changes: cgm-zig patches and what was measured">
-<meta property="og:description" content="Each cgm-zig patch on Zig 0.16.0 in plain words, with the measured result the repository records and what was not measured.">
-<meta property="og:image" content="https://danielcamposramos.github.io/cgm-zig/img/social-card.png">
-<meta name="twitter:card" content="summary_large_image">
+<meta property="og:title" content="Build checks and reports · cgm-zig">
+<meta property="og:description" content="Follow an import, see a timing report and explore the checks behind the 0.17.1 compiler release.">
+<meta property="og:image" content="https://danielcamposramos.github.io/cgm-zig/img/echosystems-logo-512.png">
+<meta name="twitter:card" content="summary">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -26,127 +26,80 @@
 </header>
 <main id="main">
 <div class="wrap">
-
 <p class="crumbs"><a href="index.html">cgm-zig</a> / What changes</p>
 <h1>What changes</h1>
-<p class="lead">cgm-zig is a patch set on Zig 0.16.0. Every new compiler behaviour sits behind a new flag, so a stock invocation behaves like stock Zig.</p>
-<p>The rows below are drawn from the repository&rsquo;s commit messages and verification records. Where the record holds no measurement of a change&rsquo;s effect, the row says <strong>not yet measured</strong> and does not claim one. The full table, with every file and commit, is in the <a href="https://github.com/danielcamposramos/cgm-zig/blob/main/README.md#what-differs-from-upstream-zig-0160">README</a>.</p>
-<p>&ldquo;Ships off&rdquo; means the change is in the build but only runs when you ask for it, because its own measurement came out slower.</p>
+<p class="lead">Look up a missing import, check the work attributed to a module or change how the compiler shares your machine.</p>
+<p><a href="#diagnostics">Reports</a> · <a href="#tooling">Early checks</a> · <a href="#threads">Workers</a> · <a href="#crash">Index limits</a> · <a href="#checked">Tests</a></p>
 
-<h2 id="crash">A crash becomes a named message</h2>
-<div class="patch-section">
-<figure class="fact-figure patch-map"><svg class="diagram" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 230" role="img" aria-labelledby="crash-map-title"><title id="crash-map-title">The index grows from 30 to 31 bits, and the limit the report line prints grows with it.</title>
-<path class="diagram-rule" d="M28 32V181"/>
-<path class="diagram-arrow" d="M28 55H54m-8-7 8 7-8 7"/>
-<text class="diagram-code" x="68" y="57">assert</text>
-<text class="diagram-detail" x="68" y="91">message</text>
-<path class="diagram-arrow" d="M28 153H54m-8-7 8 7-8 7"/>
-<text class="diagram-code" x="68" y="155">30 to 31 bits</text>
-<text class="diagram-detail" x="68" y="189">67,108,863 to 134,217,727</text>
+<h2 id="diagnostics">Read the reports together</h2>
+<p id="diagnostics-map-title">From a source checkout, set <code>z</code> to the full path of the unpacked compiler.
+This example analyzes two modules without linking a program.</p>
+<pre><code>out="$PWD/build-reports"
+mkdir -p "$out"
+(
+  cd partner_tools/fixtures/module_ledger || exit 1
+  "$z" build-exe -j2 -fno-emit-bin --analysis-order=layered \
+    --time-report-json "$out/time.json" \
+    --module-ledger "$out/ledger.json" \
+    -femit-module-graph="$out/graph.json" \
+    --dep heavy -Mroot=root.zig -Mheavy=heavy.zig
+)</code></pre>
+<dl class="facts">
+<dt>graph.json</dt><dd>Which module owns a file and where its imports lead.</dd>
+<dt>ledger.json</dt><dd>How often the compiler analyzed declarations in each module. In this example <code>heavy</code> accounts for more analyses than <code>root</code>.</dd>
+<dt>time.json</dt><dd>Compiler timings and the total number of declaration analyses. Add the ledger rows and compare the sum with <code>decls_len</code>.</dd>
+</dl>
+<p><a href="https://github.com/danielcamposramos/cgm-zig/blob/0.17.1%2Bcgm.9d2a2eb5e9/partner_tools/report_controls.py">Run the same comparison</a> with a deliberate error in the graph.
+A matching import name can still lead to the wrong file.</p>
 
-</svg></figure>
-<div class="table-wrap" role="region" aria-label="Crash and index limit" tabindex="0"><table><caption>Crash and index limit</caption><thead><tr><th scope="col">Change</th><th scope="col">What the record shows</th><th scope="col">Status</th></tr></thead><tbody>
-<tr><td data-label="Change">Running out of room in the compiler&rsquo;s index table stops with a message naming the thread, the index reached, the limit and the remedy. Stock Zig has only an <code>assert</code>, which release builds remove.</td><td data-label="What the record shows">Fired live in production twice. The 1,800-module workload then completed where every stock compiler died: exit 0, 18 min 10 s, 18.4 GiB peak (commit <code>a7f31c36</code>).</td><td data-label="Status"><span class="tag">In the promoted build</span></td></tr>
-<tr><td data-label="Change">The index grows from 30 to 31 bits, and the limit the report line prints grows with it.</td><td data-label="What the record shows">The per-partition ceiling goes from 67,108,863 to 134,217,727. The plan predicted 4 times; the tree measured 2 times, and the correction is recorded where the prediction was made. The functional suite matched its control: identical failure sets, none unique to this tree.</td><td data-label="Status"><span class="tag">In the promoted build</span></td></tr>
-</tbody></table></div>
-</div>
+<h2 id="tooling">Check before compiling</h2>
+<p id="tooling-map-title">Pass several files to <code>zig ast-check --json</code> to get a result for each.
+Supply <code>--module-graph</code>, <code>--as-module</code> and <code>--check-decls</code> for the supported checks of imports, visibility and direct call argument counts.
+The <a href="https://github.com/danielcamposramos/cgm-zig/blob/0.17.1%2Bcgm.9d2a2eb5e9/partner_tools/c9_p2_controls.py">examples</a> include ambiguous cases.
+Full type checking and compile-time execution still require the compiler.</p>
 
-<p>Source rows: <a href="https://github.com/danielcamposramos/cgm-zig/blob/main/README.md#a-the-frontend-crash-becomes-a-named-refusal">(a) in the README</a>.</p>
+<h2 id="threads">Budget workers separately from storage</h2>
+<p id="threads-map-title"><code>-jN</code> sets the number of workers.
+<code>--intern-partitions=N</code> sets how many parts share the compiler’s table of interned values.
+The fork derives the default partition count from physical cores when it can.
+The <a href="https://github.com/danielcamposramos/cgm-zig/blob/0.17.1%2Bcgm.9d2a2eb5e9/partner_tools/nested_runtime.py">nested build tests</a> exercise smaller counts too.</p>
+<p>In <code>zig build</code>, <code>--child-jobs=share</code> distributes a job budget between child compilers.
+The default is <code>keep</code>.
+The build runner can order steps by their dependencies while the compiler independently chooses which ready analysis to handle next.</p>
+<p>At <code>-j3</code>, the threaded compiler has a coordinator and two pool slots.
+When the linker takes its reserved slot, analysis can use the other one.
+The <a href="https://github.com/danielcamposramos/cgm-zig/blob/0.17.1%2Bcgm.9d2a2eb5e9/partner_tools/fixtures/threaded_reserve.zig">two-worker test</a> also checks the reverse order, when analysis starts first.</p>
 
-<h2 id="diagnostics">Messages and reports that name the thing</h2>
-<div class="patch-section">
-<figure class="fact-figure patch-map"><svg class="diagram" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 426" role="img" aria-labelledby="diagnostics-map-title"><title id="diagnostics-map-title">The error for a file owned by two modules names that file, not whichever importer was scanned first.</title>
-<path class="diagram-rule" d="M28 32V377"/>
-<path class="diagram-arrow" d="M28 55H54m-8-7 8 7-8 7"/>
-<text class="diagram-code" x="68" y="57">mod_b.zig:1:1</text>
-<text class="diagram-detail" x="68" y="91">dupe.zig:1:1</text>
-<path class="diagram-arrow" d="M28 153H54m-8-7 8 7-8 7"/>
-<text class="diagram-code" x="68" y="155">-femit-module-graph</text>
-<text class="diagram-detail" x="68" y="189">JSON before any analysis</text>
-<path class="diagram-arrow" d="M28 251H54m-8-7 8 7-8 7"/>
-<text class="diagram-code" x="68" y="253">--time-report-json</text>
-<text class="diagram-detail" x="68" y="287">time report to a file</text>
-<path class="diagram-arrow" d="M28 349H54m-8-7 8 7-8 7"/>
-<text class="diagram-code" x="68" y="351">--listen</text>
-<text class="diagram-detail" x="68" y="385">stays quiet</text>
+<h2 id="crash">One word, two different limits</h2>
+<p id="crash-map-title">Two 32-bit identifiers fit in one 64-bit word.
+An instruction reference reserves a bit for a tag.
+A compile-time identifier has the full width.
+With eight partitions, both spend three bits on the partition number.</p>
+<dl class="facts">
+<dt>Tagged reference</dt><dd>28 local bits, with a maximum of 268,435,455.</dd>
+<dt>Compile-time identifier</dt><dd>29 local bits, with a maximum of 536,870,911.</dd>
+</dl>
+<p>At 268,435,456 one encoding must refuse the value and the other must preserve it.
+The <a href="https://github.com/danielcamposramos/cgm-zig/blob/0.17.1%2Bcgm.9d2a2eb5e9/partner_tools/index_boundary.py">boundary tests</a> exercise the compiler’s own encoders and decoders.</p>
 
-</svg></figure>
-<div class="table-wrap" role="region" aria-label="Diagnostics" tabindex="0"><table><caption>Diagnostics</caption><thead><tr><th scope="col">Change</th><th scope="col">What the record shows</th><th scope="col">Status</th></tr></thead><tbody>
-<tr><td data-label="Change">The error for a file owned by two modules names that file, not whichever importer was scanned first.</td><td data-label="What the record shows">Before: <code>mod_b.zig:1:1</code>. After: <code>dupe.zig:1:1</code>. Two test snapshots that had pinned the wrong text are tightened, not weakened.</td><td data-label="Status"><span class="tag">In the promoted build</span></td></tr>
-<tr><td data-label="Change"><code>-femit-module-graph</code> writes the resolved module graph as JSON before any analysis.</td><td data-label="What the record shows">Stock invocations are byte-identical. Effect on a real workload: <strong>not yet measured</strong>.</td><td data-label="Status"><span class="tag">In the promoted build</span></td></tr>
-<tr><td data-label="Change"><code>--time-report-json &lt;path&gt;</code> writes the time report to a file, without needing a live listener.</td><td data-label="What the record shows">It made one finding measurable: the linker&rsquo;s CPU time was 11.2 times its wall time, so it ran beside analysis.</td><td data-label="Status"><span class="tag">In the promoted build</span></td></tr>
-<tr><td data-label="Change">The thread-plan report line stays quiet under <code>--listen</code>, as <code>--time-report</code> already does.</td><td data-label="What the record shows">A green <code>zig build</code> of a 13-step fixture went from 6 error lines to 0.</td><td data-label="Status"><span class="tag">In the promoted build</span></td></tr>
-</tbody></table></div>
-</div>
-
-<p>Source rows: <a href="https://github.com/danielcamposramos/cgm-zig/blob/main/README.md#b-diagnostics-that-name-the-thing">(b) in the README</a>.</p>
-
-<h2 id="threads">Threading and ordering</h2>
-<div class="patch-section">
-<figure class="fact-figure patch-map"><svg class="diagram" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 720" role="img" aria-labelledby="threads-map-title"><title id="threads-map-title">The worker count is separated from the number of index partitions, so -j moves workers and leaves the limit alone.</title>
-<path class="diagram-rule" d="M28 32V671"/>
-<path class="diagram-arrow" d="M28 55H54m-8-7 8 7-8 7"/>
-<text class="diagram-code" x="68" y="57">std.Thread.Topology</text>
-<text class="diagram-detail" x="68" y="91">physical cores and SMT siblings</text>
-<path class="diagram-arrow" d="M28 153H54m-8-7 8 7-8 7"/>
-<text class="diagram-code" x="68" y="155">-j</text>
-<text class="diagram-detail" x="68" y="189">moves workers</text>
-<path class="diagram-arrow" d="M28 251H54m-8-7 8 7-8 7"/>
-<text class="diagram-code" x="68" y="253">--step-order</text>
-<text class="diagram-detail" x="68" y="287">layered order by default</text>
-<path class="diagram-arrow" d="M28 349H54m-8-7 8 7-8 7"/>
-<text class="diagram-code" x="68" y="351">--analysis-order=layered</text>
-<text class="diagram-detail" x="68" y="385">Ships off</text>
-<path class="diagram-arrow" d="M28 447H54m-8-7 8 7-8 7"/>
-<text class="diagram-code" x="68" y="449">reserve of slots</text>
-<text class="diagram-detail" x="68" y="483">linker</text>
-<path class="diagram-arrow" d="M28 545H54m-8-7 8 7-8 7"/>
-<text class="diagram-code" x="68" y="547">--child-jobs=keep|share|N</text>
-<text class="diagram-detail" x="68" y="581">Default keep</text>
-<path class="diagram-arrow" d="M28 643H54m-8-7 8 7-8 7"/>
-<text class="diagram-code" x="68" y="645">thread-id pool</text>
-<text class="diagram-detail" x="68" y="679">refused by name</text>
-
-</svg></figure>
-<div class="table-wrap" role="region" aria-label="Threading" tabindex="0"><table><caption>Threading</caption><thead><tr><th scope="col">Change</th><th scope="col">What the record shows</th><th scope="col">Status</th></tr></thead><tbody>
-<tr><td data-label="Change"><code>std.Thread.Topology</code> reads physical cores and SMT siblings, limited to the cores the process may use. Unknown stays unknown: never guessed as 1 or half the logical count.</td><td data-label="What the record shows">7 of 7 test masks match the sysfs reference. The affinity sabotage control: <strong>not yet measured</strong>.</td><td data-label="Status"><span class="tag">In the promoted build</span></td></tr>
-<tr><td data-label="Change">The worker count is separated from the number of index partitions, so <code>-j</code> moves workers and leaves the limit alone.</td><td data-label="What the record shows"><code>-j1</code> gives 8 partitions. 1,200 files at <code>-j64</code> give the same result as <code>-j1</code>. On a 6-core, 12-thread host the derived limit is 4.00 times the crash&rsquo;s ceiling, derived from constants; the real workload&rsquo;s reproduction is <strong>not yet measured</strong> in the harness. Race freedom is read and type verified only, and named as a residual.</td><td data-label="Status"><span class="tag">In the promoted build</span></td></tr>
-<tr><td data-label="Change">Build steps run in layered order by default (<code>--step-order</code>).</td><td data-label="What the record shows">13 steps: 3.567 s layered, 3.631 s random, 3.760 s declared. A weak result, inside the noise against random.</td><td data-label="Status"><span class="tag">In the promoted build</span></td></tr>
-<tr><td data-label="Change"><code>--analysis-order=layered</code>, a priority over work that would be analysed anyway.</td><td data-label="What the record shows">+6.59% slower than insertion order in 3 of 3 paired runs, so it stays off. The new optional index behind it has no end-to-end timing yet.</td><td data-label="Status"><span class="tag off">Ships off</span></td></tr>
-<tr><td data-label="Change">A reserve of slots keeps the linker from being starved by bulk work.</td><td data-label="What the record shows">0 of 881 thread samples were parked waiting. The deliberate-failure controls: <strong>not yet measured</strong>.</td><td data-label="Status"><span class="tag">In the promoted build</span></td></tr>
-<tr><td data-label="Change"><code>zig build --child-jobs=keep|share|N</code> passes <code>-j</code> to child compilers. Default <code>keep</code>.</td><td data-label="What the record shows"><code>share</code> cut peak worker threads from 35 to 10 but was 6.55% slower in 3 of 3 paired runs, so the default stays <code>keep</code>. A small fixture is where <code>share</code> costs most; a large project could invert it.</td><td data-label="Status"><span class="tag off"><code>share</code> ships off</span></td></tr>
-<tr><td data-label="Change">A hang the patch set itself caused (a starved thread-id pool) is refused by name.</td><td data-label="What the record shows">Found by the harness and fixed in the same run: 0 hangs in 6 configurations, where the first build hung.</td><td data-label="Status"><span class="tag">In the promoted build</span></td></tr>
-</tbody></table></div>
-</div>
-
-<p>Source rows: <a href="https://github.com/danielcamposramos/cgm-zig/blob/main/README.md#c-threading-and-topology">(c) in the README</a>.</p>
-
-<h2 id="tooling">Checks before compiling</h2>
-<div class="patch-section">
-<figure class="fact-figure patch-map"><svg class="diagram" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 328" role="img" aria-labelledby="tooling-map-title"><title id="tooling-map-title">Without the flag, output is byte-identical to upstream.</title>
-<path class="diagram-rule" d="M28 32V279"/>
-<path class="diagram-arrow" d="M28 55H54m-8-7 8 7-8 7"/>
-<text class="diagram-code" x="68" y="57">ast-check --module-graph</text>
-<text class="diagram-detail" x="68" y="91">file’s imports</text>
-<path class="diagram-arrow" d="M28 153H54m-8-7 8 7-8 7"/>
-<text class="diagram-code" x="68" y="155">ast-check</text>
-<text class="diagram-detail" x="68" y="189">many files at once</text>
-<path class="diagram-arrow" d="M28 251H54m-8-7 8 7-8 7"/>
-<text class="diagram-code" x="68" y="253">Compilation.resolveEmitPath</text>
-<text class="diagram-detail" x="68" y="287">pub</text>
-
-</svg></figure>
-<div class="table-wrap" role="region" aria-label="Pre-compile tooling" tabindex="0"><table><caption>Pre-compile tooling</caption><thead><tr><th scope="col">Change</th><th scope="col">What the record shows</th><th scope="col">Status</th></tr></thead><tbody>
-<tr><td data-label="Change"><code>zig ast-check --module-graph=&lt;path&gt; file.zig</code> checks a file&rsquo;s imports against the module graph and ends with one summary you can reconcile.</td><td data-label="What the record shows">Without the flag, output is byte-identical to upstream. Effect on a workload: <strong>not yet measured</strong>.</td><td data-label="Status"><span class="tag">In the promoted build</span></td></tr>
-<tr><td data-label="Change"><code>zig ast-check</code> takes many files at once, with a machine-readable <code>--json</code> report.</td><td data-label="What the record shows">Memory stays flat: 400 files at 7.6 MB. Beyond that: <strong>not yet measured</strong>.</td><td data-label="Status"><span class="tag">In the promoted build</span></td></tr>
-<tr><td data-label="Change">One word: <code>Compilation.resolveEmitPath</code> becomes <code>pub</code>, because the module graph code calls it from another file.</td><td data-label="What the record shows">After the fix the type check reports 0 errors and the stage 3 build exits 0.</td><td data-label="Status"><span class="tag">In the promoted build</span></td></tr>
-</tbody></table></div>
-</div>
-
-<p>Source rows: <a href="https://github.com/danielcamposramos/cgm-zig/blob/main/README.md#d-pre-compile-tooling">(d)</a> and <a href="https://github.com/danielcamposramos/cgm-zig/blob/main/README.md#e-a-one-word-visibility-fix-on-upstream-code">(e) in the README</a>.</p>
-
+<h2 id="checked">What we ran</h2>
+<p>We built and ran programs on x86-64 Linux and Intel macOS.
+A <a href="index.html#fig-title">1,556-module test</a> changes one shared value, restores it and breaks one dependency.
+The two hosts also ran programs compiled on one another.</p>
+<p>Other checks follow an instruction address back to its source line and verify the debug information after unused code is removed.
+See the <a href="https://github.com/danielcamposramos/cgm-zig/blob/0.17.1%2Bcgm.9d2a2eb5e9/docs/crown/RELEASE_0.17.1.md">results, commands and known limits</a>.</p>
+<h2 id="not-claimed">What remains open</h2>
+<p>These checks cover selected workloads.
+They establish neither a general speedup nor a memory saving for other projects.
+Reusing compiled modules or debug data across independent compiler processes remains research.</p>
+<h2 id="versions">Which Zig version?</h2>
+<p>The <a href="https://github.com/danielcamposramos/cgm-zig/commit/9867625457c36c916f0414c04d0c4758eecb1e04">Zig 0.17.1 import</a> and the <a href="https://github.com/danielcamposramos/cgm-zig/commit/9d2a2eb5e909f28c2500b14b901efb7ce46f71c5">compiler revision</a> are separate points in the history.
+The <a href="https://github.com/danielcamposramos/cgm-zig/blob/0.17.1%2Bcgm.9d2a2eb5e9/partner_tools/patches_ledger.py">patch ledger</a> derives the difference.
+See the <a href="https://github.com/danielcamposramos/cgm-zig/blob/0.17.1%2Bcgm.9d2a2eb5e9/docs/crown/BUILDING_0.17.1.md">build guide</a> to repeat the checks.</p>
+<details class="history">
+<summary>Earlier compiler changes through the 0.16.0 fork</summary>
 <figure data-extra="patch-files"><!-- Patch list with its files and the recorded index limits. -->
-<figcaption>Every change to the compiler&rsquo;s source since Zig 0.16.0 was imported: 20 commits, 22 files, 4,618 lines added and 285 removed across those commits. Read from the repository&rsquo;s history by <a href="https://github.com/danielcamposramos/cgm-zig/blob/main/site/extras/generate.py">a script</a>, not typed by hand.</figcaption>
+<figcaption>The 0.16.0 record covers 20 commits, 22 files, 4,618 lines added and 285 removed across those commits. See <a href="https://github.com/danielcamposramos/cgm-zig/blob/main/site/extras/generate.py">the script that reads the history</a>.</figcaption>
 <div class="table-wrap" role="region" aria-label="Commits that change the compiler" tabindex="0"><table><caption>Commits that change the compiler</caption><thead><tr><th scope="col">Date</th><th scope="col">Change</th><th scope="col">Files</th><th scope="col">Lines</th></tr></thead><tbody>
 <tr><td data-label="Date">2026-08-22</td><td data-label="Change"><a href="https://github.com/danielcamposramos/cgm-zig/commit/8a3b1f1f76631d60352347bee4459fa6f6cb3389">InternPool: refuse by name when the per-thread Index space is exhausted</a></td><td data-label="Files"><code>src/InternPool.zig</code></td><td data-label="Lines">+44 &minus;1</td></tr>
 <tr><td data-label="Date">2026-08-22</td><td data-label="Change"><a href="https://github.com/danielcamposramos/cgm-zig/commit/7ef21e281925aa26af78a879f35c4a159bb60b52">Crown stage 0: -femit-module-graph — the compiler emits its resolved module graph as JSON</a></td><td data-label="Files"><code>lib/std/zig.zig</code>, <code>src/Compilation.zig</code>, <code>src/Compilation/EmitModuleGraph.zig</code> and 2 more</td><td data-label="Lines">+230 &minus;0</td></tr>
@@ -170,20 +123,7 @@
 <tr><td data-label="Date">2026-09-06</td><td data-label="Change"><a href="https://github.com/danielcamposramos/cgm-zig/commit/0399d2b19b71ed865cc2e6d5e21224f124e373db">Fix opt-in debug logging admission in safe compiler builds</a></td><td data-label="Files"><code>src/main.zig</code></td><td data-label="Lines">+20 &minus;7</td></tr>
 </tbody></table></div>
 </figure>
-
-<h2 id="checked">How it was checked</h2>
-<p>The repository keeps a verification harness of 38 rows that register themselves. After three defects in the harness were fixed without relaxing any row, its final table reads 22 green, 2 red, 9 unknown and 4 inconclusive. The two reds are the two features that ship off. The harness found the hang and the noisy report line above; neither was a row someone had queued. Source: <a href="https://github.com/danielcamposramos/cgm-zig/blob/main/README.md#f-documentation-and-partner-tooling-not-in-the-binary">(f) in the README</a>.</p>
-
-<h2 id="not-claimed">What is not claimed</h2>
-<ul>
-<li>No speed-up against any other configuration. The two compile-time figures above are wall-clock readings.</li>
-<li>The clean-machine cost acceptance for the newer candidate is <strong>unfulfilled</strong>, and the repository says no retroactive performance pass is given.</li>
-<li>Neither build is a portable Linux package: both need the system&rsquo;s LLVM and Clang 21.1 libraries.</li>
-<li>No change to the language, and none to the standard library beyond three additions (<code>std.Thread.Topology</code>, <code>Io.Threaded.concurrent_reserve</code> and <code>std.Build.Graph.child_jobs</code>) and one enum member, each with a stock-preserving default.</li>
-</ul>
-
-<h2 id="versions">Which Zig version</h2>
-<p>0.16.0 is the base and the patch target. Version 0.17 enters only after upstream promotes it to stable; the 0.17 development line failed on the motivating workload from language changes alone, before reaching the crash. Source: <a href="https://github.com/danielcamposramos/cgm-zig/blob/main/README.md#what-the-fork-does-not-change">README, &ldquo;What the fork does not change&rdquo;</a>.</p>
+</details>
 </div>
 </main>
 <div class="noise-band" aria-hidden="true"></div>
@@ -192,11 +132,11 @@
 <div class="footer-logo"><img src="img/echosystems-logo-512.png" srcset="img/echosystems-logo-512.png 1x, img/echosystems-logo-1024.png 2x" width="512" height="495" alt="EchoSystems AI Studios logo"></div>
 <div>
 <p><strong>cgm-zig is provided to the world by EchoSystems AI Studios.</strong></p>
-<p>It is a fork of Zig 0.16.0 and is not the Zig project&rsquo;s. Zig is by the Zig contributors and is under the MIT licence. This site uses no Zig logo or mark.</p>
+<p>This independent fork is based on Zig 0.17.1. Zig is the work of the Zig contributors, under the MIT licence.</p>
 <ul>
 <li><a href="https://github.com/danielcamposramos/cgm-zig">Repository</a></li>
 <li><a href="https://github.com/danielcamposramos/cgm-zig/releases">Releases</a></li>
-<li><a href="https://doi.org/10.5281/zenodo.23309000">Cite it (DOI)</a></li>
+<li><a href="https://doi.org/10.5281/zenodo.23309001">October 2026 release (DOI)</a></li>
 <li><a href="about.html#provenance">How it was made</a></li>
 <li><a href="https://echosystems.ai">echosystems.ai</a></li>
 </ul>

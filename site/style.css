@@ -231,3 +231,14 @@ figure[data-extra]:not(:has(> :not(template))) { display: none; }
   .install-map { float: none; width: 100%; margin: var(--space-6) 0; }
   .fact-figure { padding: var(--space-2); }
 }
+
+#releases { margin-bottom: var(--space-6); }
+.graph-figure { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: var(--space-6); }
+.graph-figure figcaption { text-align: center; margin: var(--space-4) 0 0; }
+.diagram text.input-words { font-size: 34px; font-weight: bold; fill: var(--btn-text); }
+.history { margin: var(--space-8) 0; padding-block: var(--space-4); border-top: 1px solid var(--line); }
+.history summary { font-weight: bold; color: var(--link); text-decoration: underline; text-underline-offset: .22em; cursor: pointer; }
+.history[open] summary { margin-bottom: var(--space-6); }
+@media (max-width: 40rem) {
+  .graph-figure, figure[data-extra] { padding: var(--space-2); }
+}

@@ -76,6 +76,14 @@ compiler's end-to-end verification, promotion, packaging, and publication remain
 pending. This credit does not claim those outcomes or transfer authorship of the
 original design, diagnosis, or fixes from their partners.
 
+### Stable port and Intel Mac release, December 2026
+
+**Daniel Campos Ramos** directed the upgrade, choice of hosts and acceptance criteria. His compact representation keeps two 32-bit fields in one 64-bit word. Each field's owner decides which bits belong to a tag, a partition or a local value. The [boundary controls](partner_tools/index_boundary.py) exercise that distinction. The requirement for one declaration of each rule also shaped the worker budgets and the sharing of debug declarations.
+
+**GPT 6 Astra** (OpenAI Codex) integrated the 0.17.1 import, resolved the port against the existing partner work, and carried out the compiler, library and build-tool changes described in the [release evidence](docs/crown/RELEASE_0.17.1.md). These include the compact ID correction, nested compiler roles, native header discovery, Mach-O and ELF fixes, source location checks, module accounting, package verification and native testing on both hosts. Daniel suggested measuring on the idle Intel Mac. That comparison prompted a two-worker test that exposed double counting of a reservation. Astra corrected the admission rule and verified both arrival orders. The earlier contributors retain their original commit attribution. Work that upstream 0.17.1 now covers is credited to the Zig contributors.
+
+**Claude Opus** wrote the [C7 module ledger packet](docs/crown/C7_PACKET_2026-09-10.md). **GLM 5.3** worked through the Ollama Claude-compatible harness on [C9 declaration and module checks](docs/crown/C9_P2_PACKET_2026-09-12.md). The harness name caused an earlier credit error, corrected in that packet. The release preserves the history of the two earlier declaration-checking experiments and uses the reviewed C9 implementation. The merge commits explain which bodies survived. The [0.16 README](https://github.com/danielcamposramos/cgm-zig/blob/dc0724f71267e07b8b59e88496d2896cad7d7d87/README.md) records the earlier release decisions.
+
 ## The bug, in one paragraph
 
 Compiling a large hyper-modular product — roughly 1,800 named modules / 2,300 files
@@ -134,20 +142,14 @@ born, which is the entire point, of the verse and of this repository.
 
 ## Version policy
 
-- **0.16.0 is the base and the patch target** — the complete upstream source tree
-  is this repository's first commit, imported verbatim and checksum-anchored, so
-  every patch is an auditable diff against the exact bytes upstream shipped.
-- **0.17 enters only after upstream promotes it to stable.** We measured the
-  0.17-dev line (2026-08-20 snapshot): it dies on our code in under two seconds
-  from language churn alone (`**` tokenization, `@cImport` removal) — 65 errors
-  before ever reaching the crash site. We do not pay conformance against a moving
-  target; when 0.17.0 stable ships, we evaluate it on its merits and, if adopted,
-  rebase the patchset there.
+We port to verified stable Zig versions. The 0.17 development snapshot in August failed during parsing, before the original bug could be evaluated. The stable [0.17.1 source import](https://github.com/danielcamposramos/cgm-zig/commit/9867625457c36c916f0414c04d0c4758eecb1e04) is the comparison point for this release. [Input checksums and bootstrap steps](docs/crown/BUILDING_0.17.1.md) are part of the public record.
+
+In `0.17.1+cgm.9d2a2eb5e9` the suffix identifies [the commit used for the compiler and its library](https://github.com/danielcamposramos/cgm-zig/commit/9d2a2eb5e909f28c2500b14b901efb7ce46f71c5). The release tag adds a cancellation check and the final documentation. Earlier releases keep their historical version strings.
 
 ## Our commitments
 
-1. **Minimal divergence.** This is a patchset on upstream 0.16.0, rebase-friendly,
-   no language changes. If upstream ever fixes the defect class, this patchset
+1. **Minimal divergence.** Keep the patch set small and follow the upstream language.
+   If upstream ever fixes the defect class, this patchset
    shrinks toward zero and the fork retires with thanks.
 2. **Honest provenance, always.** Every patch commit here names its authors — human
    and AI — and links its evidence. We will never present AI-assisted work as
@@ -156,17 +158,9 @@ born, which is the entire point, of the verse and of this repository.
    diagnosis to reach Zig upstream, everything in this repository is theirs for the
    asking, under the same MIT license they gave us.
 
-## Roadmap state (kept brief; the living detail is docs/crown/)
+## Roadmap
 
-- `docs/crown/PLAN.md` — the staged design (0, 0.5, 1, 2a-2d), with the
-  residency-bounded "module is the tile" goal and the pre-compile tooling rungs.
-- `docs/crown/DOCTRINE.md` — the seven design principles every patch answers to.
-- `docs/crown/INTERNALS_MAP.md` — stage 1, done: cited map from 7 Sonnet readers +
-  Opus synthesis.
-- **Stage 0 landed**: `-femit-module-graph` (commit `7ef21e28`) — fleshed by Sonnet,
-  adversarially reviewed by Opus (which caught two real correctness defects before
-  landing; both fixed as prescribed), orchestrated by Fable. Parse-verified;
-  compile-verification queued behind the diagnostic-compiler work.
+The [release record](docs/crown/RELEASE_0.17.1.md) distinguishes the working graph, checker, module ledger and debug metadata from planned sharing across compiler processes. The [design plan](docs/crown/PLAN.md), [doctrine](docs/crown/DOCTRINE.md) and [internals map](docs/crown/INTERNALS_MAP.md) retain the reasoning and authorship of the earlier stages. Use the current source and release tests when an older observation names a superseded file or command.
 
 ## License
 

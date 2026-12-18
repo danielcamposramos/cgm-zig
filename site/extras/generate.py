@@ -5,7 +5,7 @@
   python3 site/extras/generate.py            rewrite site/index.html and site/changes.html in place
   python3 site/extras/generate.py --check    exit 1 if the pages are not what this script would write
 
-patch-files (changes.html): every commit of main that changes the compiler's source (src/, lib/) since the
+patch-files (changes.html): historical non-merge commits that change the compiler's source (src/, lib/) since the
 upstream import, read from git: its date, its subject, the files it touches and the lines it adds and removes.
 build-timings (index.html): the runs the README and BUILDING.md record, each with its workload and its source.
 The runs are written here as data, each with the line it comes from; nothing is measured by this script.
@@ -19,22 +19,22 @@ from pathlib import Path
 SITE = Path(__file__).resolve().parent.parent
 REPO = SITE.parent
 IMPORT = '754b7a3872'           # "Import upstream Zig 0.16.0 verbatim"
-MAIN = 'origin/main'
+HISTORY = 'dc0724f71267e07b8b59e88496d2896cad7d7d87'  # Last 0.16 site release
 GH = 'https://github.com/danielcamposramos/cgm-zig'
 
 # The recorded runs. Different workloads: never one scale, never compared with each other.
 RUNS = [
     ('Stock Zig 0.16.0', 'The full build of about 1,800 modules, as one compilation unit',
-     'Died silently after more than two hours, every time', f'{GH}/blob/main/README.md#why-this-fork-exists', 'README'),
+     'Died silently after more than two hours, every time', f'{GH}/blob/{HISTORY}/README.md#why-this-fork-exists', 'README'),
     ('cgm-zig 0.16.0+cgm.046d6833', 'The same full build',
      'Completed in under 45 minutes, six full builds in a row without running out of memory',
-     f'{GH}/blob/main/README.md#why-this-fork-exists', 'README'),
+     f'{GH}/blob/{HISTORY}/README.md#why-this-fork-exists', 'README'),
     ('cgm-zig at commit a7f31c36', 'The same workload, the run in which the named message fired twice',
      'Completed, exit 0, in 18 min 10 s with an 18.4 GiB peak',
-     f'{GH}/blob/main/README.md#a-the-frontend-crash-becomes-a-named-refusal', 'README, (a)'),
+     f'{GH}/blob/{HISTORY}/README.md#a-the-frontend-crash-becomes-a-named-refusal', 'README, (a)'),
     ('Building cgm-zig itself', 'A clean build of the compiler under an 8-CPU mask on a busy host',
-     'About 41 minutes; 8 to 9 minutes on an idle, unconstrained host',
-     f'{GH}/blob/main/docs/crown/BUILDING.md', 'BUILDING.md'),
+     'About 41 minutes on that run, 8 to 9 minutes on an idle, unconstrained host',
+     f'{GH}/blob/{HISTORY}/docs/crown/BUILDING.md', 'BUILDING.md'),
 ]
 
 
@@ -43,7 +43,7 @@ def git(*args):
 
 
 def commits():
-    out = git('log', '--reverse', '--no-merges', '--numstat', '--format=%x01%H%x02%cs%x02%s', f'{IMPORT}..{MAIN}', '--', 'src', 'lib')
+    out = git('log', '--reverse', '--no-merges', '--numstat', '--format=%x01%H%x02%cs%x02%s', f'{IMPORT}..{HISTORY}', '--', 'src', 'lib')
     rows = []
     for block in out.split('\x01')[1:]:
         head, _, rest = block.partition('\n')
@@ -74,9 +74,9 @@ def patch_files():
                     f'<td data-label="Change"><a href="{GH}/commit/{sha}">{e(subject)}</a></td>'
                     f'<td data-label="Files">{names}</td>'
                     f'<td data-label="Lines">+{a:,} &minus;{r:,}</td></tr>')
-    return (f'<figcaption>Every change to the compiler&rsquo;s source since Zig 0.16.0 was imported: {len(rows)} commits, '
-            f'{len(files)} files, {added:,} lines added and {removed:,} removed across those commits. Read from the repository&rsquo;s history by '
-            f'<a href="{GH}/blob/main/site/extras/generate.py">a script</a>, not typed by hand.</figcaption>\n'
+    return (f'<figcaption>The 0.16.0 record covers {len(rows)} commits, '
+            f'{len(files)} files, {added:,} lines added and {removed:,} removed across those commits. See '
+            f'<a href="{GH}/blob/main/site/extras/generate.py">the script that reads the history</a>.</figcaption>\n'
             '<div class="table-wrap" role="region" aria-label="Commits that change the compiler" tabindex="0"><table>'
             '<caption>Commits that change the compiler</caption><thead><tr><th scope="col">Date</th><th scope="col">Change</th>'
             '<th scope="col">Files</th><th scope="col">Lines</th></tr></thead><tbody>\n' + '\n'.join(body) + '\n</tbody></table></div>')
@@ -87,7 +87,7 @@ def build_timings():
                      f'<td data-label="What the record shows">{e(r)}</td>'
                      f'<td data-label="Source"><a href="{u}">{e(s)}</a></td></tr>' for c, w, r, u, s in RUNS)
     return ('<figcaption>The runs the repository records, each with its workload. They are wall-clock readings on the '
-            'maintainer&rsquo;s build station; the rows are different workloads and are not compared with each other.</figcaption>\n'
+            'maintainer&rsquo;s build station. Each row describes its own workload.</figcaption>\n'
             '<div class="table-wrap" role="region" aria-label="Recorded runs" tabindex="0"><table><caption>Recorded runs</caption>'
             '<thead><tr><th scope="col">Compiler</th><th scope="col">Workload</th><th scope="col">What the record shows</th>'
             '<th scope="col">Source</th></tr></thead><tbody>\n' + body + '\n</tbody></table></div>')

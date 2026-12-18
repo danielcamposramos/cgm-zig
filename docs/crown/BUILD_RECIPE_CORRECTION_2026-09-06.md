@@ -38,7 +38,7 @@ The build guide and fork skill now specify the two correct switches, warn agains
 
 Skill validation command:
 ~~~sh
-python3 /home/daniel/.codex/skills/.system/skill-creator/scripts/quick_validate.py .claude/skills/cgm-zig
+python3 "$HOME/.codex/skills/.system/skill-creator/scripts/quick_validate.py" .claude/skills/cgm-zig
 ~~~
 Result: exit 0, Skill is valid. This checks skill structure, not build correctness; the generated commands above are the behavioral evidence.
 
