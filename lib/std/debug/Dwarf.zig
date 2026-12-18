@@ -243,6 +243,25 @@ pub const Die = struct {
         };
     }
 
+    /// A linker can mark a discarded range with the all-ones address.
+    /// Check that value before adding an offset. Zero can be a live address.
+    fn pcRange(self: *const Die, di: *const Dwarf, endian: Endian, unit: *const CompileUnit) error{InvalidDebugInfo}!?PcRange {
+        const start = self.getAttrAddr(di, endian, AT.low_pc, unit) catch |err| switch (err) {
+            error.MissingDebugInfo => return null,
+            else => |e| return e,
+        };
+        if (start == try maxAddress(unit.addr_size_bytes)) return null;
+        const high = self.getAttr(AT.high_pc) orelse return null;
+        return .{
+            .start = start,
+            .end = switch (high.*) {
+                .addr => |end| end,
+                .udata => |offset| try addOffset(start, offset),
+                else => return bad(),
+            },
+        };
+    }
+
     fn getAttrSecOffset(self: *const Die, id: u64) !u64 {
         const form_value = self.getAttr(id) orelse return error.MissingDebugInfo;
         return form_value.getUInt(u64);
@@ -509,30 +528,11 @@ fn scanAllFunctions(di: *Dwarf, gpa: Allocator, endian: Endian) ScanError!void {
                         break :x null;
                     };
 
-                    var range_added = if (die_obj.getAttrAddr(di, endian, AT.low_pc, &compile_unit)) |low_pc| blk: {
-                        if (die_obj.getAttr(AT.high_pc)) |high_pc_value| {
-                            const pc_end = switch (high_pc_value.*) {
-                                .addr => |value| value,
-                                .udata => |offset| low_pc + offset,
-                                else => return bad(),
-                            };
-
-                            try di.func_list.append(gpa, .{
-                                .name = fn_name,
-                                .pc_range = .{
-                                    .start = low_pc,
-                                    .end = pc_end,
-                                },
-                            });
-
-                            break :blk true;
-                        }
-
-                        break :blk false;
-                    } else |err| blk: {
-                        if (err != error.MissingDebugInfo) return err;
-                        break :blk false;
-                    };
+                    var range_added = false;
+                    if (try die_obj.pcRange(di, endian, &compile_unit)) |range| {
+                        try di.func_list.append(gpa, .{ .name = fn_name, .pc_range = range });
+                        range_added = true;
+                    }
 
                     if (die_obj.getAttr(AT.ranges)) |ranges_value| blk: {
                         var iter = DebugRangeIterator.init(ranges_value, di, endian, &compile_unit) catch |err| {
@@ -636,26 +636,7 @@ fn scanAllCompileUnits(di: *Dwarf, gpa: Allocator, endian: Endian) ScanError!voi
             .src_loc_cache = null,
         };
 
-        compile_unit.pc_range = x: {
-            if (compile_unit_die.getAttrAddr(di, endian, AT.low_pc, &compile_unit)) |low_pc| {
-                if (compile_unit_die.getAttr(AT.high_pc)) |high_pc_value| {
-                    const pc_end = switch (high_pc_value.*) {
-                        .addr => |value| value,
-                        .udata => |offset| low_pc + offset,
-                        else => return bad(),
-                    };
-                    break :x PcRange{
-                        .start = low_pc,
-                        .end = pc_end,
-                    };
-                } else {
-                    break :x null;
-                }
-            } else |err| {
-                if (err != error.MissingDebugInfo) return err;
-                break :x null;
-            }
-        };
+        compile_unit.pc_range = try compile_unit_die.pcRange(di, endian, &compile_unit);
 
         try di.compile_unit_list.append(gpa, compile_unit);
 
@@ -756,7 +737,8 @@ const DebugRangeIterator = struct {
     pub fn next(self: *@This()) !?PcRange {
         const endian = self.endian;
         const addr_size_bytes = self.compile_unit.addr_size_bytes;
-        switch (self.section_type) {
+        const marker = try maxAddress(addr_size_bytes);
+        while (true) switch (self.section_type) {
             .debug_rnglists => {
                 const kind = try self.fr.takeByte();
                 switch (kind) {
@@ -764,7 +746,7 @@ const DebugRangeIterator = struct {
                     RLE.base_addressx => {
                         const index = try self.fr.takeLeb128(u64);
                         self.base_address = try self.di.readDebugAddr(endian, self.compile_unit, index);
-                        return try self.next();
+                        continue;
                     },
                     RLE.startx_endx => {
                         const start_index = try self.fr.takeLeb128(u64);
@@ -772,6 +754,7 @@ const DebugRangeIterator = struct {
 
                         const end_index = try self.fr.takeLeb128(u64);
                         const end_addr = try self.di.readDebugAddr(endian, self.compile_unit, end_index);
+                        if (start_addr == marker) continue;
 
                         return .{
                             .start = start_addr,
@@ -783,7 +766,8 @@ const DebugRangeIterator = struct {
                         const start_addr = try self.di.readDebugAddr(endian, self.compile_unit, start_index);
 
                         const len = try self.fr.takeLeb128(u64);
-                        const end_addr = start_addr + len;
+                        if (start_addr == marker) continue;
+                        const end_addr = try addOffset(start_addr, len);
 
                         return .{
                             .start = start_addr,
@@ -794,19 +778,21 @@ const DebugRangeIterator = struct {
                         const start_addr = try self.fr.takeLeb128(u64);
                         const end_addr = try self.fr.takeLeb128(u64);
 
-                        // This is the only kind that uses the base address
+                        // Only offset pairs depend on the current base.
+                        if (self.base_address == marker) continue;
                         return .{
-                            .start = self.base_address + start_addr,
-                            .end = self.base_address + end_addr,
+                            .start = try addOffset(self.base_address, start_addr),
+                            .end = try addOffset(self.base_address, end_addr),
                         };
                     },
                     RLE.base_address => {
                         self.base_address = try readAddress(&self.fr, endian, addr_size_bytes);
-                        return try self.next();
+                        continue;
                     },
                     RLE.start_end => {
                         const start_addr = try readAddress(&self.fr, endian, addr_size_bytes);
                         const end_addr = try readAddress(&self.fr, endian, addr_size_bytes);
+                        if (start_addr == marker) continue;
 
                         return .{
                             .start = start_addr,
@@ -816,7 +802,8 @@ const DebugRangeIterator = struct {
                     RLE.start_length => {
                         const start_addr = try readAddress(&self.fr, endian, addr_size_bytes);
                         const len = try self.fr.takeLeb128(u64);
-                        const end_addr = start_addr + len;
+                        if (start_addr == marker) continue;
+                        const end_addr = try addOffset(start_addr, len);
 
                         return .{
                             .start = start_addr,
@@ -831,20 +818,20 @@ const DebugRangeIterator = struct {
                 const end_addr = try readAddress(&self.fr, endian, addr_size_bytes);
                 if (start_addr == 0 and end_addr == 0) return null;
 
-                // The entry with start_addr = max_representable_address selects a new value for the base address
-                const max_representable_address = ~@as(u64, 0) >> @intCast(64 - addr_size_bytes);
-                if (start_addr == max_representable_address) {
+                // In a pre-v5 list the same bits select a new base.
+                if (start_addr == marker) {
                     self.base_address = end_addr;
-                    return try self.next();
+                    continue;
                 }
+                if (self.base_address == marker) continue;
 
                 return .{
-                    .start = self.base_address + start_addr,
-                    .end = self.base_address + end_addr,
+                    .start = try addOffset(self.base_address, start_addr),
+                    .end = try addOffset(self.base_address, end_addr),
                 };
             },
             else => unreachable,
-        }
+        };
     }
 };
 
@@ -1682,6 +1669,17 @@ fn readFormatSizedInt(r: *Reader, format: std.dwarf.Format, endian: Endian) !u64
     };
 }
 
+fn addOffset(base: u64, offset: u64) error{InvalidDebugInfo}!u64 {
+    return std.math.add(u64, base, offset) catch bad();
+}
+
+fn maxAddress(addr_size_bytes: u8) error{InvalidDebugInfo}!u64 {
+    return switch (addr_size_bytes) {
+        inline 2, 4, 8 => |len| maxInt(@Int(.unsigned, len * 8)),
+        else => bad(),
+    };
+}
+
 fn readAddress(r: *Reader, endian: Endian, addr_size_bytes: u8) !u64 {
     return switch (addr_size_bytes) {
         2 => try r.takeInt(u16, endian),
@@ -1689,4 +1687,71 @@ fn readAddress(r: *Reader, endian: Endian, addr_size_bytes: u8) !u64 {
         8 => try r.takeInt(u64, endian),
         else => return bad(),
     };
+}
+
+test "DWARF address markers respect the target width in legacy ranges" {
+    var unit: CompileUnit = undefined;
+    var di: Dwarf = undefined;
+    // A maximum-width start selects a base. The byte count is not a bit count.
+    for ([_]u8{ 2, 4, 8 }) |width| {
+        unit.addr_size_bytes = width;
+        var buf: [6 * @sizeOf(u64)]u8 = @splat(0);
+        @memset(buf[0..width], 0xff);
+        buf[width] = 0x30;
+        buf[2 * width] = 1;
+        buf[3 * width] = 3;
+        var iter: DebugRangeIterator = .{
+            .base_address = 0,
+            .section_type = .debug_ranges,
+            .di = &di,
+            .endian = .little,
+            .compile_unit = &unit,
+            .fr = .fixed(&buf),
+        };
+        try std.testing.expectEqual(PcRange{ .start = 0x31, .end = 0x33 }, (try iter.next()).?);
+        try std.testing.expectEqual(null, try iter.next());
+    }
+}
+
+test "DWARF address markers skip discarded ranges and preserve address zero" {
+    var unit: CompileUnit = undefined;
+    var di: Dwarf = undefined;
+    unit.addr_size_bytes = 2;
+    const buf = [_]u8{
+        RLE.start_length, 0xff,            0xff,            5,
+        RLE.base_address, 0xff,            0xff,            RLE.offset_pair,
+        1,                3,               RLE.start_end,   0xff,
+        0xff,             0xff,            0xff,            RLE.base_address,
+        0,                0,               RLE.offset_pair, 0,
+        4,                RLE.end_of_list,
+    };
+    var iter: DebugRangeIterator = .{
+        .base_address = 0,
+        .section_type = .debug_rnglists,
+        .di = &di,
+        .endian = .little,
+        .compile_unit = &unit,
+        .fr = .fixed(&buf),
+    };
+    try std.testing.expectEqual(PcRange{ .start = 0, .end = 4 }, (try iter.next()).?);
+    try std.testing.expectEqual(null, try iter.next());
+}
+
+test "DWARF address markers reject an overrun and omit a discarded PC" {
+    var unit: CompileUnit = undefined;
+    var di: Dwarf = undefined;
+    var attrs = [_]Die.Attr{
+        .{ .id = AT.low_pc, .value = .{ .addr = 0 } },
+        .{ .id = AT.high_pc, .value = .{ .udata = 7 } },
+    };
+    const die: Die = .{ .tag_id = DW.TAG.subprogram, .has_children = false, .attrs = &attrs };
+    for ([_]u8{ 2, 4, 8 }) |width| {
+        unit.addr_size_bytes = width;
+        attrs[0].value.addr = try maxAddress(width);
+        try std.testing.expectEqual(null, try die.pcRange(&di, .little, &unit));
+        attrs[0].value.addr = 0;
+        try std.testing.expectEqual(PcRange{ .start = 0, .end = 7 }, (try die.pcRange(&di, .little, &unit)).?);
+    }
+    attrs[0].value.addr = maxInt(u64) - 1;
+    try std.testing.expectError(error.InvalidDebugInfo, die.pcRange(&di, .little, &unit));
 }

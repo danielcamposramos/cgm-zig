@@ -72,11 +72,18 @@ pub fn debugTombstoneValue(self: Atom, target: Symbol, elf_file: *Elf) ?u64 {
     if (target.mergeSubsection(elf_file)) |msub| {
         if (msub.alive) return null;
     }
-    if (target.atom(elf_file)) |atom_ptr| {
-        if (atom_ptr.alive) return null;
-    }
+    const dropped = target.atom(elf_file);
+    if (dropped) |atom_ptr| if (atom_ptr.alive) return null;
     const atom_name = self.name(elf_file);
     if (!mem.startsWith(u8, atom_name, ".debug")) return null;
+    // A low_pc of zero with a nonzero length would describe a real range.
+    // DWARF issue 200609.1 reserves the all-ones address for discarded
+    // code. Legacy range-list selectors below have a different meaning.
+    if (dropped) |atom_ptr| {
+        if (mem.eql(u8, atom_name, ".debug_info") and
+            atom_ptr.inputShdr(elf_file).sh_flags & elf.SHF_EXECINSTR != 0)
+            return std.math.maxInt(u64);
+    }
     return if (mem.eql(u8, atom_name, ".debug_loc") or mem.eql(u8, atom_name, ".debug_ranges")) 1 else 0;
 }
 
@@ -1217,14 +1224,16 @@ const x86_64 = struct {
                 try writer.writeInt(u64, value, .little)
             else
                 try writer.writeInt(i64, S + A, .little),
-            .DTPOFF32 => if (atom.debugTombstoneValue(target.*, elf_file)) |value|
-                try writer.writeInt(u64, value, .little)
-            else
-                try writer.writeInt(i32, @as(i32, @intCast(S + A - DTP)), .little),
-            .DTPOFF64 => if (atom.debugTombstoneValue(target.*, elf_file)) |value|
-                try writer.writeInt(u64, value, .little)
-            else
-                try writer.writeInt(i64, S + A - DTP, .little),
+            inline .DTPOFF32, .DTPOFF64 => |kind| {
+                // The relocation owns the field width even when its target
+                // was discarded. Both paths must leave the next field intact.
+                const Int = if (kind == .DTPOFF32) i32 else i64;
+                const dtp_offset: i64 = if (atom.debugTombstoneValue(target.*, elf_file)) |value|
+                    @bitCast(value)
+                else
+                    S + A - DTP;
+                try writer.writeInt(Int, @intCast(dtp_offset), .little);
+            },
             .GOTOFF64 => try writer.writeInt(i64, S + A - GOT, .little),
             .GOTPC64 => try writer.writeInt(i64, GOT + A, .little),
             .SIZE32 => {

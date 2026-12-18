@@ -75,6 +75,13 @@ fn collectRoots(roots: *std.array_list.Managed(*Atom), elf_file: *Elf) !void {
     }.atomRoots;
 
     if (elf_file.zigObjectPtr()) |zo| {
+        // ZigObject owns one frame atom for all of its functions. Keep
+        // that atom eligible for relocation, without following its back
+        // references as roots. Only live code should keep code alive.
+        if (zo.eh_frame_index) |index| {
+            const frames = zo.atom(zo.symbol(index).ref.index).?;
+            _ = markAtom(frames);
+        }
         try atomRoots(zo.asFile(), roots, elf_file);
     }
     for (elf_file.objects.items) |index| {
