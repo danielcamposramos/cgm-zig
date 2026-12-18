@@ -1655,9 +1655,17 @@ fn getSegmentProt(segname: []const u8) macho.vm_prot_t {
     return .{ .READ = true, .WRITE = true };
 }
 
-fn getSegmentRank(segname: []const u8) u8 {
+fn getSegmentRank(self: *const MachO, segname: []const u8) u64 {
     if (mem.eql(u8, segname, "__PAGEZERO")) return 0x0;
-    if (mem.eql(u8, segname, "__LINKEDIT")) return 0xf;
+    if (mem.eql(u8, segname, "__LINKEDIT")) return math.maxInt(u64);
+    // The self-hosted backend reserves VM ranges above ordinary segments in
+    // initMetadata. dyld requires both load commands and file-backed bytes in
+    // VM order. Use those reservations for both sorts, including after growth.
+    if (self.zig_text_seg_index != null) {
+        if (self.getSegmentByName(segname)) |id| {
+            if (self.isZigSegment(id)) return self.segments.items[id].vmaddr;
+        }
+    }
     if (mem.find(u8, segname, "ZIG")) |_| return 0xe;
     if (mem.startsWith(u8, segname, "__TEXT")) return 0x1;
     if (mem.startsWith(u8, segname, "__DATA_CONST")) return 0x2;
@@ -1665,10 +1673,9 @@ fn getSegmentRank(segname: []const u8) u8 {
     return 0x4;
 }
 
-fn segmentLessThan(ctx: void, lhs: []const u8, rhs: []const u8) bool {
-    _ = ctx;
-    const lhs_rank = getSegmentRank(lhs);
-    const rhs_rank = getSegmentRank(rhs);
+fn segmentLessThan(ctx: *const MachO, lhs: []const u8, rhs: []const u8) bool {
+    const lhs_rank = ctx.getSegmentRank(lhs);
+    const rhs_rank = ctx.getSegmentRank(rhs);
     if (lhs_rank == rhs_rank) {
         return mem.order(u8, lhs, rhs) == .lt;
     }
@@ -1701,7 +1708,7 @@ fn getSectionRank(section: macho.section_64) u8 {
     }
 }
 
-fn sectionLessThan(ctx: void, lhs: macho.section_64, rhs: macho.section_64) bool {
+fn sectionLessThan(ctx: *const MachO, lhs: macho.section_64, rhs: macho.section_64) bool {
     if (mem.eql(u8, lhs.segName(), rhs.segName())) {
         const lhs_rank = getSectionRank(lhs);
         const rhs_rank = getSectionRank(rhs);
@@ -1719,7 +1726,7 @@ pub fn sortSections(self: *MachO) !void {
 
         pub fn lessThan(macho_file: *MachO, lhs: @This(), rhs: @This()) bool {
             return sectionLessThan(
-                {},
+                macho_file,
                 macho_file.sections.items(.header)[lhs.index],
                 macho_file.sections.items(.header)[rhs.index],
             );
@@ -2031,7 +2038,7 @@ fn initSegments(self: *MachO) !void {
 
         pub fn lessThan(macho_file: *MachO, lhs: @This(), rhs: @This()) bool {
             return segmentLessThan(
-                {},
+                macho_file,
                 macho_file.segments.items[lhs.index].segName(),
                 macho_file.segments.items[rhs.index].segName(),
             );
@@ -2139,15 +2146,15 @@ fn allocateSections(self: *MachO) !void {
         prev_seg_id = curr_seg_id;
     }
 
-    fileoff = mem.alignForward(u32, fileoff, page_size);
+    // A section may have grown into a free range before an earlier segment.
+    // Move only those that overlap or precede the end of the ordered prefix.
+    var next_fileoff = mem.alignForward(u64, fileoff, page_size);
     for (slice.items(.header)[last_index..], slice.items(.segment_id)[last_index..]) |*header, seg_id| {
         if (header.isZerofill()) continue;
-        if (header.offset < fileoff) {
+        if (header.offset < next_fileoff) {
             const existing_size = header.size;
-            header.size = 0;
-
-            // Must move the entire section.
-            const new_offset = try self.findFreeSpace(existing_size, page_size);
+            const new_offset = try self.findFreeSpaceFrom(next_fileoff, existing_size, page_size);
+            const offset = try self.cast(u32, new_offset);
 
             log.debug("moving '{s},{s}' from 0x{x} to 0x{x}", .{
                 header.segName(),
@@ -2158,10 +2165,10 @@ fn allocateSections(self: *MachO) !void {
 
             try self.copyRangeAllZeroOut(header.offset, new_offset, existing_size);
 
-            header.offset = @intCast(new_offset);
-            header.size = existing_size;
+            header.offset = offset;
             self.segments.items[seg_id].fileoff = new_offset;
         }
+        next_fileoff = mem.alignForward(u64, header.offset + header.size, page_size);
     }
 }
 
@@ -3122,7 +3129,11 @@ pub fn allocatedSizeVirtual(self: *MachO, start: u64) u64 {
 }
 
 pub fn findFreeSpace(self: *MachO, object_size: u64, min_alignment: u32) !u64 {
-    var start: u64 = 0;
+    return self.findFreeSpaceFrom(0, object_size, min_alignment);
+}
+
+fn findFreeSpaceFrom(self: *MachO, min_offset: u64, object_size: u64, min_alignment: u32) !u64 {
+    var start = min_offset;
     while (try self.detectAllocCollision(start, object_size)) |item_end| {
         start = mem.alignForward(u64, item_end, min_alignment);
     }
