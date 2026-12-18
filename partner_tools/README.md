@@ -19,6 +19,8 @@ top-level, collision-proof by name.
 | Tool | One line |
 |---|---|
 | `fork_status.py` | Toolchain, patchset-vs-base, tree state — the eyes |
+| `index_boundary.py` | Run ten real index, capture and refusal probes against stock and patched 0.17.1 |
+| `c9_p2_controls.py` | Check the fixture contract, then use `--run /absolute/path/to/zig` for the 53 executable controls |
 | `repro.py` | Fire a stored args-file compile under `/usr/bin/time -v`, print the receipt block |
 | `oracle_lib.py` | Anchored-edit / negative-control / revert-sha-verified helpers |
 | `oracle_conventions.md` | The PRE/POST + fired-control idiom, written down |
