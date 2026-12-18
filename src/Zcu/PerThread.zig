@@ -42,6 +42,70 @@ zcu: *Zcu,
 tid: Id,
 
 pub const IdBacking = u7;
+/// Each compilation has its own InternPool and one update coordinator
+/// and concurrent linker. Those jobs may wait on work that needs a worker
+/// ID. Giving them per-pool slots leaves the worker budget intact even
+/// while the parent and several runtime sub-compilations overlap.
+pub const Role = enum(IdBacking) {
+    main,
+    linker,
+
+    pub const count = @typeInfo(Role).@"enum".field_names.len;
+    const scoped = !InternPool.single_threaded and build_options.io_mode == .threaded;
+    const Binding = struct {
+        depth: usize = 0,
+        previous: Id = .main,
+        role: Id = .main,
+
+        pub fn restore(saved: Binding) void {
+            if (!scoped) return;
+            assert(Id.recursive_depth == 1 and Id.recursive_tid == saved.role);
+            Id.recursive_tid = saved.previous;
+            Id.recursive_depth = saved.depth;
+        }
+    };
+
+    /// Inline tasks recursively borrow the role of their caller. Nested
+    /// updates restore the caller on every exit, including cancellation.
+    /// Evented tasks cannot rely on thread-local bindings.
+    pub fn bind(role: Role) Binding {
+        if (!scoped) return .{};
+        const tid: Id = @fromBackingInt(@backingInt(role));
+        const saved: Binding = .{
+            .depth = Id.recursive_depth,
+            .previous = if (Id.recursive_depth != 0) Id.recursive_tid else .main,
+            .role = tid,
+        };
+        Id.recursive_tid = tid;
+        Id.recursive_depth = 1;
+        return saved;
+    }
+};
+
+test "partition role bindings restore an inline caller across a nested update" {
+    if (!Role.scoped) return error.SkipZigTest;
+    const io = std.testing.io;
+    const depth = Id.recursive_depth;
+    {
+        const outer = Role.linker.bind();
+        defer outer.restore();
+        const link_id = Id.acquire(io);
+        defer link_id.release(io);
+        try std.testing.expect(link_id != .main and @backingInt(link_id) < Role.count);
+        {
+            const inner = Role.main.bind();
+            defer inner.restore();
+            const child = Id.acquire(io);
+            defer child.release(io);
+            try std.testing.expectEqual(Id.main, child);
+        }
+        const again = Id.acquire(io);
+        defer again.release(io);
+        try std.testing.expectEqual(link_id, again);
+    }
+    try std.testing.expectEqual(depth, Id.recursive_depth);
+}
+
 pub const Id = if (InternPool.single_threaded) enum {
     main,
 
@@ -97,8 +161,10 @@ pub const Id = if (InternPool.single_threaded) enum {
 
     pub fn allocate(arena: Allocator, n: usize) Allocator.Error!void {
         assert(available_tids.items.len == 0);
-        try available_tids.ensureTotalCapacityPrecise(arena, n - 1);
-        for (1..n) |tid| available_tids.appendAssumeCapacity(@fromBackingInt(@intCast(tid)));
+        const first = if (Role.scoped) Role.count else 1;
+        assert(n >= first);
+        try available_tids.ensureTotalCapacityPrecise(arena, n - first);
+        for (first..n) |tid| available_tids.appendAssumeCapacity(@fromBackingInt(@intCast(tid)));
         pool_len = n;
         switch (build_options.io_mode) {
             .threaded => {

@@ -20,12 +20,10 @@
 //! extra worker halves — for a power-of-two crossing — the index space available to the
 //! partition that does nearly all the allocating.
 //!
-//! This file does not yet split those two roles apart; it names the quantities, derives
-//! them exactly as the three lines above did, and reports the result. Reporting comes
-//! first on purpose: a derivation nobody can see is a derivation nobody can debug, and
-//! the numbers reported here are precisely the ones an operator needs when patch/001's
-//! named partition-exhaustion panic fires. The panic says which partition overflowed;
-//! this line says what chose the partition count, and from which instrument.
+//! Worker width and InternPool partition count are independent. The
+//! partition count governs the current 31-bit index ceiling. Each
+//! compilation's coordinator and linker use their own reserved positions
+//! in its pool. Other threaded jobs borrow the remaining IDs.
 //!
 //! ## R2, and why this file does not fix it — a refusal, stated rather than skipped
 //!
@@ -76,48 +74,10 @@ partitions_source: Source,
 /// than silently applied: `-j1` asking for one partition and getting two is exactly the
 /// kind of quiet adjustment that makes a later measurement inexplicable.
 partitions_floored: bool,
-/// How many partitions are reachable by *worker* allocation, as opposed to being
-/// permanently spoken for. Two always are: tid `.main` is held by the main thread for the
-/// whole compilation (`Compilation.zig:4548`), and the linker task acquires one at
-/// `link/Queue.zig:152` and releases it only on return (`:153`). So this is
-/// `partitions - 2` exactly — a derived consequence, never a knob.
-///
-/// **This comment used to claim it was "already enforced, by a mechanism that predates
-/// this file". That claim was false, and believing it is what shipped a deadlock.**
-/// `Zcu.PerThread.Id.allocate(K)` stocks `available_tids` with `K - 1` ids
-/// (`Zcu/PerThread.zig:99-112`) and `acquire`/`release` are a bounded semaphore over them
-/// (`:113-152`) — but a bounded semaphore with **zero** permits does not enforce a bound,
-/// it blocks forever. `acquire` has no refusal path and no timeout: it waits on `tid_cond`
-/// until an id appears, and when `alloc_lanes == 0` none ever will, because the linker
-/// holds the pool's only assignable id for the entire compilation.
-///
-/// Measured: on a 2-physical / 4-logical mask, with NO FLAGS, the pre-fix compiler printed
-/// `alloc lanes 0` and then hung (rc=124 under `timeout 120`) while the unpatched
-/// reference completed the identical command. The number was computed, printed, and
-/// consulted by nothing — the compiler named the cause of its own hang and did not act
-/// on it. A number a tool reports but never acts on is decoration.
-///
-/// It is enforced NOW, and deliberately not here: `starvedLanes` below is the predicate,
-/// and `setThreadLimit` (`src/main.zig`) is where it acts — the one site that holds both
-/// quantities and that calls `Id.allocate` to build the pool. Derived plans can no longer
-/// reach the starved state at all (`min_derived_basis`).
-///
-/// NAMED RESIDUAL — the separate admission gate the dossier designed (§2.3 edit 3) is
-/// NOT shipped here, and the reason is not oversight. Its purpose was hazard H1: with
-/// `M_wide > K`, allocating workers beyond `K - 2` park inside `Id.acquire` while holding
-/// a runner slot. That is real, but (a) after the A1 lane split the parking exposure is
-/// codegen and `@embedFile` only — AstGen, the widest phase, no longer takes a tid for
-/// its body at all; (b) the consequential harm of parked workers was
-/// `busy_count` inflation starving the linker's `io.concurrent` slot (dossier R3), and
-/// that is closed independently and more robustly by the `concurrent_reserve` rider,
-/// which holds regardless of what the compiler does above it; and (c) the gate cannot
-/// address the inline-async trap it is sometimes assumed to, because
-/// `Io.Threaded.async` past its limit runs the task on the CALLING thread
-/// (`Io/Threaded.zig:2100-2105`) whatever an in-flight counter says. What remains is
-/// wasted context switches, whose cost is unmeasured — and a permit that leaks on a
-/// cancellation path hangs the main thread, a failure this lane could not test for
-/// because no compiler could be built. Shipping an untestable blocking mechanism to buy
-/// an unmeasured saving is the wrong trade; the gate is queued behind V15 instead.
+/// Worker IDs left after reserving the per-compilation roles. A previous
+/// implementation borrowed linker and nested coordinator IDs from this
+/// same worker budget. A cold compiler-rt build could leave no ID for
+/// the import work both compilations were awaiting.
 alloc_lanes: usize,
 /// `ceil(log2(max(partitions, 2)))`, the same expression `InternPool.init` uses
 /// (`InternPool.zig:6331`) on the same input.
@@ -171,25 +131,14 @@ pub const PartitionsArg = union(enum) {
     logical,
 };
 
-/// `1 << 7`, from `Zcu.PerThread.IdBacking` being `u7`: `Id.allocate(n)` hands out tids
-/// `1..n-1` as `@enumFromInt`, so `n - 1` must fit in the backing type.
-/// `InternPool.init`'s own `assert(available_threads <= maxInt(u8))`
-/// (`InternPool.zig:6293`) is looser and is therefore not the binding limit.
+/// The highest partition number must fit in the thread ID.
 const max_partitions = @as(usize, std.math.maxInt(Zcu.PerThread.IdBacking)) + 1;
 
 /// The smallest partition count a DERIVED plan may produce, and it is a liveness bound
 /// rather than a tuning choice.
 ///
-/// `Zcu.PerThread.Id.allocate(n)` seeds the assignable-tid pool with `n - 1` ids
-/// (`Zcu/PerThread.zig:99-112`). The linker acquires one through `io.concurrent` and holds
-/// it for the entire compilation (dossier §1.1, row A7). So the ids actually available to
-/// allocating workers are `n - 2` — the `alloc lanes` number this file already reports.
-///
-/// At `n = 2` that is **zero**, and a worker that asks for a tid waits on `tid_cond`
-/// forever (`:116-136`): no error, no timeout, no output. That is the silent-hang class
-/// patch/001 exists to abolish and that patch/002 Finding 3 refused a one-line change
-/// over — and the `(K, M_wide)` split re-introduced it by a different route, because K and
-/// the worker count stopped being the same integer.
+/// Two partitions cover the coordinator and linker. Concurrent work
+/// needs another. At a power of two the smallest such plan has four.
 ///
 /// **Measured, not reasoned:** on a mask of 2 physical / 4 logical CPUs — the ordinary
 /// shape of a 2-core CI container — the pre-fix compiler derived `physical = 2`, hence
@@ -206,7 +155,7 @@ const max_partitions = @as(usize, std.math.maxInt(Zcu.PerThread.IdBacking)) + 1;
 /// This floor binds the DERIVED path only. An explicitly given `--intern-partitions=2` is
 /// still honoured, because an operator's stated number is not overridden silently — it is
 /// instead refused by name when it cannot make progress (`starvedLanes`).
-const min_derived_basis = 4;
+const min_derived_basis = std.math.ceilPowerOfTwoAssert(usize, Zcu.PerThread.Role.count + 1);
 
 /// The width of an `InternPool.Index` payload once the tid is shifted in.
 ///
@@ -267,15 +216,7 @@ const index_bits = 31;
 /// * **`K`'s floor is 2, never 1.** patch/002 Finding 3 binds: all three of its edges
 ///   fire at `tid_width == 0`. The floor lives in `finish` so it is reported, not just
 ///   applied.
-/// * **`M_alloc = K - 2` is not a third knob.** A gate permit exists precisely to
-///   reserve a tid, and two tids are permanently spoken for (`.main` for the whole
-///   compilation, one held by the linker task from `link/Queue.zig:152` until it
-///   returns). So the derived triple is a derived *pair* plus one subtraction. The
-///   number is oversubscribed against physical cores by design (on a 6c/12t host: 6
-///   gated workers + main + linker = 8 allocating-capable tasks over 6 cores, ~1.33x),
-///   justified by two of the eight usually being blocked rather than running
-///   (`Zcu.zig:5311`, `link/Queue.zig:189`) — a reading, not a measurement. V13 decides
-///   it; if it is wrong, `M_alloc` clamps to `physical` in one line.
+/// * Worker allocation capacity follows from the two reserved roles.
 ///
 /// **The honest limit of all of this**, stated so the design is not oversold: the
 /// topology probe helps decisively in the 4-14 physical-core band and does not save wide
@@ -303,12 +244,7 @@ pub fn derive(n_jobs: ?u32, partitions_arg: ?PartitionsArg) ThreadPlan {
             // count with no round-up, which is what reproduces stock `tid_width`.
             .logical => break :p .{ @max(topology.logical, 1), .logical },
         };
-        // FLOORED AT 4, NOT 2, AND THIS IS A DEADLOCK FIX -- see `min_derived_basis`.
-        // A derived K of 2 leaves `alloc_lanes = K - 2 = 0`: the tid pool holds K-1 = 1
-        // assignable id, the linker takes it and holds it for the whole compilation, and
-        // every worker that then asks for a tid blocks forever. Measured on a 2-physical
-        // / 4-logical host with NO FLAGS AT ALL: patched rc=124 (silent hang), reference
-        // rc=0. Flooring at 4 means a derived plan always has at least two lanes.
+        // Preserve both role slots and at least one worker ID.
         const basis = @max(topology.physical orelse topology.logical, min_derived_basis);
         const width = std.math.log2_int_ceil(usize, basis);
         const rounded = @as(usize, 1) << @intCast(width);
@@ -346,7 +282,7 @@ fn finish(
         .partitions_source = partitions_source,
         .partitions_floored = used != partitions,
         .partitions_saturated = partitions_saturated,
-        .alloc_lanes = used -| 2,
+        .alloc_lanes = used -| Zcu.PerThread.Role.count,
         .tid_width = tid_width,
         .items_per_partition = @as(u32, (1 << index_bits) - 1) >> tid_width,
     };
@@ -363,8 +299,7 @@ fn finish(
 ///
 /// The condition is `alloc_lanes == 0 and workers > 1`, and both halves are deliberate:
 ///
-///   * `alloc_lanes == 0` is the structural fact — the linker holds the pool's only
-///     assignable id, so no worker can ever obtain one.
+///   * Zero means the two reserved roles occupy every partition.
 ///   * `workers > 1` spares the legitimate serial member. At `-j1` nothing runs
 ///     concurrently, `Io.Threaded`'s async limit sends every task inline, and the main
 ///     thread has `Id.acquire`'s recursive shortcut, so no tid is ever requested.
@@ -429,7 +364,7 @@ pub fn report(plan: ThreadPlan) void {
     std.log.info(
         "threads: topology {s} / {d} logical{s} (probe: {t}); " ++
             "workers {d} ({s}); intern partitions {d} ({s}{s}{s}); " ++
-            "alloc lanes {d} (= partitions - 2, main + linker reserved); " ++
+            "alloc lanes {d} (= partitions - {d}, main + linker reserved); " ++
             "{s} items per partition; override with -j<N> --intern-partitions=<N|logical>",
         .{
             physical_text,
@@ -445,6 +380,7 @@ pub fn report(plan: ThreadPlan) void {
             // a number that stopped tracking must say so where it is read.
             if (plan.partitions_saturated) ", SATURATED at the u7 tid ceiling" else "",
             plan.alloc_lanes,
+            Zcu.PerThread.Role.count,
             groupDigits(plan.items_per_partition, &items_buf),
         },
     );

@@ -4490,6 +4490,8 @@ fn performAllTheWork(
     if (comp.zcu) |zcu| {
         // Regardless of errors, `comp.zcu` needs to update its generation number.
         defer zcu.generation += 1;
+        const role = Zcu.PerThread.Role.main.bind();
+        defer role.restore();
         const active = zcu.acquire();
         defer active.release();
         try active.pt.update(main_progress_node, &decl_work_timer);

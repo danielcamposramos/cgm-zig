@@ -152,6 +152,8 @@ pub fn finishZcuQueue(q: *Queue, comp: *Compilation) void {
 
 fn runLinkTasks(q: *Queue, comp: *Compilation) Io.Cancelable!void {
     const io = comp.io;
+    const role = Zcu.PerThread.Role.linker.bind();
+    defer role.restore();
     const tid: Zcu.PerThread.Id = .acquire(io);
     defer tid.release(io);
 
