@@ -24,6 +24,10 @@ top-level, collision-proof by name.
 | `const_signature_oracle.py` | Compare five independent compiler traces. Each process must report signatures |
 | `dwoid_completeness.py` | Compare emitted debug files to the compiler trace with LLVM 22 and a missing-path control |
 | `c9_p2_controls.py` | Check the fixture contract, then use `--run /absolute/path/to/zig` for the 53 executable controls |
+| `graph_replay.py` | Generate a module graph of configurable depth. Change one shared input, run the program and validate every fixture edge |
+| `report_controls.py` | Test the report destinations, per-module totals and strict graph replay with a broken dependency |
+| `maker_controls.py` | Compare scheduler decisions to the arguments passed to each child and run the result |
+| `nested_runtime.py` | Exercise nested compiler runtime builds across worker and partition limits with cold and warm caches |
 | `repro.py` | Fire a stored args-file compile under `/usr/bin/time -v`, print the receipt block |
 | `oracle_lib.py` | Anchored-edit / negative-control / revert-sha-verified helpers |
 | `oracle_conventions.md` | The PRE/POST + fired-control idiom, written down |
