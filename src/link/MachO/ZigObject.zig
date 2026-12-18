@@ -918,14 +918,22 @@ fn updateNavCode(
 
     log.debug("updateNavCode {f} 0x{x}", .{ nav.fqn.fmt(ip), nav_index });
 
-    const mod = zcu.navFileScope(nav_index).mod.?;
-    const target = &mod.resolved_target.result;
-    const required_alignment = switch (nav.resolved.?.@"align") {
-        .none => switch (mod.optimize_mode) {
-            .debug, .safe, .fast => target_util.defaultFunctionAlignment(target),
-            .small => target_util.minFunctionAlignment(target),
+    // Both code and data pass through here. Data can require alignment
+    // stricter than the target's preferred function alignment.
+    const ty = Type.fromInterned(nav.resolved.?.type);
+    const required_alignment = switch (ty.zigTypeTag(zcu)) {
+        .@"fn" => blk: {
+            const mod = zcu.navFileScope(nav_index).mod.?;
+            const target = &mod.resolved_target.result;
+            break :blk switch (nav.resolved.?.@"align") {
+                .none => switch (mod.optimize_mode) {
+                    .debug, .safe, .fast => target_util.defaultFunctionAlignment(target),
+                    .small => target_util.minFunctionAlignment(target),
+                }.maxStrict(ty.abiAlignment(zcu)),
+                else => |a| a.maxStrict(target_util.minFunctionAlignment(target)),
+            };
         },
-        else => |a| a.maxStrict(target_util.minFunctionAlignment(target)),
+        else => zcu.navAlignment(nav_index),
     };
 
     const sect = &macho_file.sections.items(.header)[sect_index];
