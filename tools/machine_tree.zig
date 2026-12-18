@@ -63,7 +63,7 @@ const usage =
     \\  --verify         token-stream identity check per file (control P1)
     \\  --check          verify the EXISTING rendered tree against the source and
     \\                   write NOTHING. Names the first mismatching token per file.
-    \\  --quiet          only the summary line
+    \\  --quiet          suppress the summary
     \\  --tokenize-only  walk and tokenize only; write nothing. The instrument for
     \\                   comparing a tokenizer pass over the commented tree with one
     \\                   over the MR tree.
@@ -386,16 +386,63 @@ fn writeHr(gpa: Allocator, rel: []const u8, comments: []const Comment) Allocator
 
 const Row = struct {
     path: []const u8,
-    src_sha: [64]u8,
-    mr_sha: [64]u8,
-    hr_sha: [64]u8,
+    src_sha256: []const u8,
+    mr_sha256: []const u8,
+    hr_sha256: []const u8,
     src_bytes: usize,
     mr_bytes: usize,
     src_lines: usize,
     mr_lines: usize,
-    tokens: usize,
     rewritten: bool,
+
+    fn before(_: void, a: Row, b: Row) bool {
+        return std.mem.lessThan(u8, a.path, b.path);
+    }
+
+    fn sameProjection(a: Row, b: Row) bool {
+        inline for (@typeInfo(Row).@"struct".field_names) |name| {
+            // The previous render's write decision is historical.
+            if (comptime std.mem.eql(u8, name, "rewritten")) continue;
+            const left = @field(a, name);
+            const right = @field(b, name);
+            if (@TypeOf(left) == []const u8) {
+                if (!std.mem.eql(u8, left, right)) return false;
+            } else if (left != right) return false;
+        }
+        return true;
+    }
 };
+
+const Manifest = struct {
+    renderer_version: []const u8,
+    mode: Mode,
+    out: []const u8,
+    files: []Row,
+
+    fn matches(expected: Manifest, actual: Manifest) bool {
+        // A caller may address the same output via a different path. The
+        // stored output spelling is provenance. Check the contents by name.
+        if (!std.mem.eql(u8, expected.renderer_version, actual.renderer_version) or
+            expected.mode != actual.mode or expected.files.len != actual.files.len) return false;
+        std.mem.sort(Row, actual.files, {}, Row.before);
+        for (expected.files, actual.files) |a, b| if (!a.sameProjection(b)) return false;
+        return true;
+    }
+};
+
+fn inside(path: []const u8, dir: []const u8) bool {
+    return dir.len != 0 and std.mem.startsWith(u8, path, dir) and
+        (path.len == dir.len or std.fs.path.isSep(dir[dir.len - 1]) or std.fs.path.isSep(path[dir.len]));
+}
+
+fn guardOutput(arena: Allocator, root: []const u8, output: []const u8, dirs: []const []const u8) !void {
+    if (inside(root, output)) fatal("refusing to write over the source root '{s}'", .{root});
+    for (dirs) |sub| {
+        const source = try std.fs.path.resolve(arena, &.{ root, sub });
+        if (inside(output, source) or inside(source, output))
+            fatal("output '{s}' overlaps input '{s}'", .{ output, source });
+    }
+}
 
 fn countLines(s: []const u8) usize {
     return std.mem.count(u8, s, "\n") + 1;
@@ -470,15 +517,35 @@ pub fn main(init: std.process.Init) !void {
     const root_abs = try std.fs.path.resolve(arena, &.{ cwd_abs, root });
     var root_dir = try Io.Dir.cwd().openDir(io, root, .{});
     defer root_dir.close(io);
-    try Io.Dir.cwd().createDirPath(io, out_path);
-    var dest = try Io.Dir.cwd().openDir(io, out_path, .{});
+    if (tokenize_only and check_only) fatal("--check and --tokenize-only are mutually exclusive", .{});
+    for (dirs.items) |sub| {
+        if (sub.len == 0 or std.fs.path.isAbsolute(sub)) fatal("--dir must name a relative subtree", .{});
+        var parts = std.fs.path.componentIterator(sub);
+        while (parts.next()) |part| {
+            if (std.mem.eql(u8, part.name, "..") or std.mem.eql(u8, part.name, "."))
+                fatal("--dir must stay under the source root: '{s}'", .{sub});
+        }
+    }
+    if (!check_only and !tokenize_only) {
+        const out_abs = try std.fs.path.resolve(arena, &.{ cwd_abs, out_path });
+        try guardOutput(arena, root_abs, out_abs, dirs.items);
+        try Io.Dir.cwd().createDirPath(io, out_path);
+        // Check the actual directories too, including an aliased output.
+        const real_root = try Io.Dir.cwd().realPathFileAlloc(io, root, arena);
+        const real_out = try Io.Dir.cwd().realPathFileAlloc(io, out_path, arena);
+        try guardOutput(arena, real_root, real_out, dirs.items);
+        for (dirs.items) |sub| {
+            const real_sub = try root_dir.realPathFileAlloc(io, sub, arena);
+            if (inside(real_out, real_sub) or inside(real_sub, real_out))
+                fatal("output '{s}' overlaps input '{s}'", .{ real_out, real_sub });
+        }
+    }
+    var dest = Io.Dir.cwd().openDir(io, if (tokenize_only) root else out_path, .{}) catch |err|
+        fatal("cannot open output '{s}': {s}", .{ out_path, @errorName(err) });
     defer dest.close(io);
 
     var rows: std.ArrayList(Row) = .empty;
-    defer {
-        for (rows.items) |r| gpa.free(r.path);
-        rows.deinit(gpa);
-    }
+    defer rows.deinit(gpa);
 
     var total_src: usize = 0;
     var total_mr: usize = 0;
@@ -511,6 +578,7 @@ pub fn main(init: std.process.Init) !void {
             // renderer has no opinion about a C header or a `.zon` value and must
             // not acquire one; it only has to make the tree complete.
             if (!std.mem.endsWith(u8, entry.basename, ".zig")) {
+                if (tokenize_only) continue;
                 const blob = try root_dir.readFileAlloc(io, rel, gpa, .limited(1 << 31));
                 defer gpa.free(blob);
                 mirrored += 1;
@@ -610,19 +678,34 @@ pub fn main(init: std.process.Init) !void {
             if (verify and line_mode == .compact) {
                 if (try verifyMap(gpa, src, r.mr, r.map)) |m| {
                     map_mismatches += 1;
-                    try out.print("MAP MISMATCH {s}: rendered line {d} -> source line {d}: {s}\n",
-                        .{ rel, m.rendered_line, m.source_line, m.why });
+                    try out.print("MAP MISMATCH {s}: rendered line {d} -> source line {d}: {s}\n", .{ rel, m.rendered_line, m.source_line, m.why });
                 }
             }
 
+            const hr_rel = try std.fmt.allocPrint(gpa, "hr/{s}.md", .{rel});
+            defer gpa.free(hr_rel);
+            const map_rel = try std.fmt.allocPrint(gpa, "{s}{s}", .{ rel, LineMap.extension });
+            defer gpa.free(map_rel);
             var did = false;
-            if (!check_only) {
+            if (check_only) {
+                // Equal tokens alone allow column drift. Compare each product
+                // with the bytes its own renderer produced for this source.
+                if (!std.mem.eql(u8, subject, r.mr)) {
+                    mismatches += 1;
+                    try out.print("RENDER MISMATCH {s}\n", .{rel});
+                }
+                for ([_][]const u8{ hr_rel, map_rel }, [_][]const u8{ hr, map_bytes_buf }) |file, expected| {
+                    const disk = dest.readFileAlloc(io, file, gpa, .limited(1 << 30)) catch |err|
+                        fatal("--check: cannot read '{s}': {s}", .{ file, @errorName(err) });
+                    defer gpa.free(disk);
+                    if (!std.mem.eql(u8, disk, expected)) {
+                        mismatches += 1;
+                        try out.print("SIDECAR MISMATCH {s}\n", .{file});
+                    }
+                }
+            } else {
                 did = try writeIfDifferent(io, dest, gpa, rel, r.mr);
-                const hr_rel = try std.fmt.allocPrint(gpa, "hr/{s}.md", .{rel});
-                defer gpa.free(hr_rel);
                 _ = try writeIfDifferent(io, dest, gpa, hr_rel, hr);
-                const map_rel = try std.fmt.allocPrint(gpa, "{s}{s}", .{ rel, LineMap.extension });
-                defer gpa.free(map_rel);
                 _ = try writeIfDifferent(io, dest, gpa, map_rel, map_bytes_buf);
                 if (did) rewritten += 1;
             }
@@ -632,15 +715,14 @@ pub fn main(init: std.process.Init) !void {
             total_dropped += r.lines_dropped;
 
             try rows.append(gpa, .{
-                .path = try gpa.dupe(u8, rel),
-                .src_sha = hashHex(src),
-                .mr_sha = hashHex(r.mr),
-                .hr_sha = hashHex(hr),
+                .path = try arena.dupe(u8, rel),
+                .src_sha256 = try arena.dupe(u8, &hashHex(src)),
+                .mr_sha256 = try arena.dupe(u8, &hashHex(r.mr)),
+                .hr_sha256 = try arena.dupe(u8, &hashHex(hr)),
                 .src_bytes = src.len,
                 .mr_bytes = subject.len,
                 .src_lines = src_lines,
                 .mr_lines = mr_lines,
-                .tokens = if (verify) countTokens(subject) else 0,
                 .rewritten = did,
             });
         }
@@ -651,20 +733,43 @@ pub fn main(init: std.process.Init) !void {
         try out.flush();
         return;
     }
-    if (!check_only) try writeManifest(io, dest, gpa, rows.items, line_mode, out_path);
+    std.mem.sort(Row, rows.items, {}, Row.before);
+    const manifest: Manifest = .{
+        .renderer_version = renderer_version,
+        .mode = line_mode,
+        .out = out_path,
+        .files = rows.items,
+    };
+    const manifest_path = "MANIFEST.json";
+    if (check_only) {
+        const disk = dest.readFileAlloc(io, manifest_path, gpa, .limited(1 << 30)) catch |err|
+            fatal("--check: cannot read " ++ manifest_path ++ ": {s}", .{@errorName(err)});
+        defer gpa.free(disk);
+        const parsed = std.json.parseFromSlice(Manifest, gpa, disk, .{}) catch |err|
+            fatal("MANIFEST MISMATCH: {s}", .{@errorName(err)});
+        defer parsed.deinit();
+        if (!manifest.matches(parsed.value)) {
+            mismatches += 1;
+            try out.writeAll("MANIFEST MISMATCH: mode, version or source rows differ\n");
+        }
+    } else {
+        const encoded = try std.json.Stringify.valueAlloc(gpa, manifest, .{ .whitespace = .indent_2 });
+        defer gpa.free(encoded);
+        _ = try writeIfDifferent(io, dest, gpa, manifest_path, encoded);
+    }
 
     if (!quiet) {
+        // A corrupted on-disk projection can be longer than its source.
+        // A diagnostic must still reach the caller in that case.
+        const removed = @as(i128, total_src) - @as(i128, total_mr);
+        const percent: f64 = if (total_src == 0) 0 else @as(f64, @floatFromInt(removed)) * 100.0 / @as(f64, @floatFromInt(total_src));
         try out.print("zig_files={d} mirrored={d} ({d} bytes) rewritten={d} src_bytes={d} mr_bytes={d} removed={d} ({d:.2}%)\n", .{
-            rows.items.len, mirrored, mirrored_bytes, rewritten, total_src, total_mr,
-            total_src - total_mr,
-            @as(f64, @floatFromInt(total_src - total_mr)) * 100.0 / @as(f64, @floatFromInt(total_src)),
+            rows.items.len, mirrored, mirrored_bytes, rewritten, total_src, total_mr, removed, percent,
         });
-        if (line_mode == .compact) try out.print("lines_dropped={d} map_lines={d} map_bytes={d}\n",
-            .{ total_dropped, map_lines, map_bytes });
+        if (line_mode == .compact) try out.print("lines_dropped={d} map_lines={d} map_bytes={d}\n", .{ total_dropped, map_lines, map_bytes });
         if (line_mode == .keep) try out.print("line_mismatches={d}\n", .{line_mismatches});
         if (verify) try out.print("tokens_compared={d} mismatches={d}\n", .{ total_tokens, mismatches });
-        if (verify and line_mode == .compact) try out.print("map_lines_checked={d} map_mismatches={d}\n",
-            .{ map_lines, map_mismatches });
+        if (verify and line_mode == .compact) try out.print("map_lines_checked={d} map_mismatches={d}\n", .{ map_lines, map_mismatches });
     }
     try out.flush();
 
@@ -678,29 +783,15 @@ fn writeIfDifferent(io: Io, dest: Io.Dir, gpa: Allocator, rel: []const u8, bytes
     if (dest.readFileAlloc(io, rel, gpa, .limited(1 << 30))) |old| {
         defer gpa.free(old);
         if (std.mem.eql(u8, old, bytes)) return false;
-    } else |_| {}
-    try dest.writeFile(io, .{ .sub_path = rel, .data = bytes });
-    return true;
-}
-
-fn writeManifest(io: Io, dest: Io.Dir, gpa: Allocator, rows: []const Row, mode: Mode, out_path: []const u8) !void {
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(gpa);
-    try ap(gpa, &buf,
-        "{{\n  \"renderer_version\": \"{s}\",\n  \"mode\": \"{s}\",\n  \"out\": \"{s}\",\n  \"files\": [\n",
-        .{ renderer_version, @tagName(mode), out_path },
-    );
-    for (rows, 0..) |r, n| {
-        try ap(gpa, &buf,
-            "    {{\"path\":\"{s}\",\"src_sha256\":\"{s}\",\"mr_sha256\":\"{s}\",\"hr_sha256\":\"{s}\"," ++
-                "\"src_bytes\":{d},\"mr_bytes\":{d},\"src_lines\":{d},\"mr_lines\":{d},\"rewritten\":{}}}{s}\n",
-            .{
-                r.path,       &r.src_sha,   &r.mr_sha, &r.hr_sha, r.src_bytes,
-                r.mr_bytes,   r.src_lines,  r.mr_lines, r.rewritten,
-                if (n + 1 == rows.len) "" else ",",
-            },
-        );
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
     }
-    try buf.appendSlice(gpa, "  ]\n}\n");
-    try dest.writeFile(io, .{ .sub_path = "MANIFEST.json", .data = buf.items });
+    // Publish a complete file. A pre-existing hard link must never turn a
+    // generated output into an in-place edit of the original.
+    var file = try dest.createFileAtomic(io, rel, .{ .replace = true });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, bytes);
+    try file.replace(io);
+    return true;
 }
