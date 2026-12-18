@@ -73,40 +73,33 @@ const riscv64_relocs = Table(11, elf.R_RISCV, .{
     .{ .tlsdesc, .TLSDESC },
 });
 
-pub fn decode(r_type: u32, cpu_arch: std.Target.Cpu.Arch) ?Kind {
-    return switch (cpu_arch) {
-        .x86_64 => x86_64_relocs.decode(r_type),
-        .aarch64, .aarch64_be => aarch64_relocs.decode(r_type),
-        .riscv64, .riscv64be => riscv64_relocs.decode(r_type),
-        else => @panic("TODO unhandled cpu arch"),
+pub fn decode(r_type: u32, backend: Elf.RelocationBackend) ?Kind {
+    return switch (backend) {
+        inline else => |selected| @field(@This(), @tagName(selected) ++ "_relocs").decode(r_type),
     };
 }
 
 pub fn encode(comptime kind: Kind, cpu_arch: std.Target.Cpu.Arch) u32 {
-    return switch (cpu_arch) {
-        .x86_64 => x86_64_relocs.encode(kind),
-        .aarch64, .aarch64_be => aarch64_relocs.encode(kind),
-        .riscv64, .riscv64be => riscv64_relocs.encode(kind),
-        else => @panic("TODO unhandled cpu arch"),
+    return switch (Elf.RelocationBackend.forArch(cpu_arch).?) {
+        inline else => |selected| @field(@This(), @tagName(selected) ++ "_relocs").encode(kind),
     };
 }
 
 pub const dwarf = struct {
     pub fn crossSectionRelocType(format: DW.Format, cpu_arch: std.Target.Cpu.Arch) u32 {
-        return switch (cpu_arch) {
+        return switch (Elf.RelocationBackend.forArch(cpu_arch).?) {
             .x86_64 => @backingInt(@as(elf.R_X86_64, switch (format) {
                 .@"32" => .@"32",
                 .@"64" => .@"64",
             })),
-            .aarch64, .aarch64_be => @backingInt(@as(elf.R_AARCH64, switch (format) {
+            .aarch64 => @backingInt(@as(elf.R_AARCH64, switch (format) {
                 .@"32" => .ABS32,
                 .@"64" => .ABS64,
             })),
-            .riscv64, .riscv64be => @backingInt(@as(elf.R_RISCV, switch (format) {
+            .riscv64 => @backingInt(@as(elf.R_RISCV, switch (format) {
                 .@"32" => .@"32",
                 .@"64" => .@"64",
             })),
-            else => @panic("TODO unhandled cpu arch"),
         };
     }
 
@@ -116,7 +109,7 @@ pub const dwarf = struct {
         address_size: Dwarf.AddressSize,
         cpu_arch: std.Target.Cpu.Arch,
     ) u32 {
-        return switch (cpu_arch) {
+        return switch (Elf.RelocationBackend.forArch(cpu_arch).?) {
             .x86_64 => @backingInt(@as(elf.R_X86_64, switch (source_section) {
                 else => switch (address_size) {
                     .@"32" => if (target.flags.is_tls) .DTPOFF32 else .@"32",
@@ -125,7 +118,7 @@ pub const dwarf = struct {
                 },
                 .debug_frame => .PC32,
             })),
-            .aarch64, .aarch64_be => @backingInt(@as(elf.R_AARCH64, switch (source_section) {
+            .aarch64 => @backingInt(@as(elf.R_AARCH64, switch (source_section) {
                 else => switch (address_size) {
                     .@"32" => .ABS32,
                     .@"64" => .ABS64,
@@ -133,7 +126,7 @@ pub const dwarf = struct {
                 },
                 .debug_frame => .PREL32,
             })),
-            .riscv64, .riscv64be => @backingInt(@as(elf.R_RISCV, switch (source_section) {
+            .riscv64 => @backingInt(@as(elf.R_RISCV, switch (source_section) {
                 else => switch (address_size) {
                     .@"32" => .@"32",
                     .@"64" => .@"64",
@@ -141,7 +134,6 @@ pub const dwarf = struct {
                 },
                 .debug_frame => unreachable,
             })),
-            else => @panic("TODO unhandled cpu arch"),
         };
     }
 
@@ -162,11 +154,10 @@ pub fn fmtRelocType(r_type: u32, cpu_arch: std.Target.Cpu.Arch) std.fmt.Alt(Form
 
 fn formatRelocType(ctx: FormatRelocTypeCtx, writer: *std.Io.Writer) std.Io.Writer.Error!void {
     const r_type = ctx.r_type;
-    switch (ctx.cpu_arch) {
+    switch (Elf.RelocationBackend.forArch(ctx.cpu_arch) orelse return writer.print("unknown({d})", .{r_type})) {
         .x86_64 => try writer.print("R_X86_64_{s}", .{@tagName(@as(elf.R_X86_64, @fromBackingInt(@intCast(r_type))))}),
-        .aarch64, .aarch64_be => try writer.print("R_AARCH64_{s}", .{@tagName(@as(elf.R_AARCH64, @fromBackingInt(@intCast(r_type))))}),
-        .riscv64, .riscv64be => try writer.print("R_RISCV_{s}", .{@tagName(@as(elf.R_RISCV, @fromBackingInt(@intCast(r_type))))}),
-        else => unreachable,
+        .aarch64 => try writer.print("R_AARCH64_{s}", .{@tagName(@as(elf.R_AARCH64, @fromBackingInt(@intCast(r_type))))}),
+        .riscv64 => try writer.print("R_RISCV_{s}", .{@tagName(@as(elf.R_RISCV, @fromBackingInt(@intCast(r_type))))}),
     }
 }
 

@@ -290,11 +290,9 @@ fn resolveReloc(rec: anytype, sym: *const Symbol, rel: elf.Elf64_Rela, elf_file:
         sym.name(elf_file),
     });
 
-    switch (cpu_arch) {
-        .x86_64 => try x86_64.resolveReloc(rec, elf_file, rel, P, S + A, contents[offset..]),
-        .aarch64, .aarch64_be => try aarch64.resolveReloc(rec, elf_file, rel, P, S + A, contents[offset..]),
-        .riscv64, .riscv64be => try riscv.resolveReloc(rec, elf_file, rel, P, S + A, contents[offset..]),
-        else => return error.UnsupportedCpuArch,
+    const backend = Elf.RelocationBackend.forArch(cpu_arch) orelse return error.UnsupportedCpuArch;
+    switch (backend) {
+        inline else => |selected| try @field(@This(), @tagName(selected)).resolveReloc(rec, elf_file, rel, P, S + A, contents[offset..]),
     }
 }
 
@@ -562,7 +560,7 @@ const aarch64 = struct {
     }
 };
 
-const riscv = struct {
+const riscv64 = struct {
     fn resolveReloc(rec: anytype, elf_file: *Elf, rel: elf.Elf64_Rela, source: i64, target: i64, data: []u8) !void {
         dev.checkAny(&.{ .llvm_backend, .riscv64_backend });
         const r_type: elf.R_RISCV = @fromBackingInt(@intCast(rel.r_type()));

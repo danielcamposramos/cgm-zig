@@ -32,7 +32,6 @@ path: Path,
 file_handle: File.HandleIndex,
 index: File.Index,
 
-header: ?elf.Elf64_Ehdr = null,
 shdrs: std.ArrayList(elf.Elf64_Shdr) = .empty,
 
 symtab: std.ArrayList(elf.Elf64_Sym) = .empty,
@@ -134,42 +133,46 @@ pub fn parseCommon(
 
     const header_buffer = try Elf.preadAllAlloc(gpa, io, handle, offset, @sizeOf(elf.Elf64_Ehdr));
     defer gpa.free(header_buffer);
-    self.header = @as(*align(1) const elf.Elf64_Ehdr, @ptrCast(header_buffer)).*;
-    if (!mem.eql(u8, self.header.?.e_ident[0..4], elf.MAGIC)) {
-        return diags.failParse(path, "not an ELF file", .{});
+    // Read the file's class before interpreting any width-dependent field.
+    // A static archive only needs names and symbols. Its members keep their
+    // original class, even though the linker uses wide records internally.
+    var hdr_reader = Io.Reader.fixed(header_buffer);
+    const hdr = elf.Header.read(&hdr_reader) catch |err|
+        return diags.failParse(path, "invalid ELF header: {t}", .{err});
+    if (target.toElfMachine() != hdr.machine)
+        return diags.failParse(path, "invalid ELF machine type: {s}", .{@tagName(hdr.machine)});
+    if (hdr.is_64 != (target.ptrBitWidth() > 32) or hdr.endian != target.cpu.arch.endian())
+        return diags.failParse(path, "ELF class or byte order does not match the target", .{});
+    const flags_offset: usize = if (hdr.is_64) @offsetOf(elf.Elf64_Ehdr, "e_flags") else @offsetOf(elf.Elf32_Ehdr, "e_flags");
+    try validateEFlags(diags, path, target, mem.readInt(u32, header_buffer[flags_offset..][0..4], hdr.endian));
+
+    if (hdr.shnum == 0) {
+        if (hdr.shoff != 0) return diags.failParse(path, "extended ELF section numbering is unsupported", .{});
+        return;
     }
-
-    const em = target.toElfMachine();
-    if (em != self.header.?.e_machine) {
-        return diags.failParse(path, "invalid ELF machine type: {s}", .{
-            @tagName(self.header.?.e_machine),
-        });
-    }
-    try validateEFlags(diags, path, target, self.header.?.e_flags);
-
-    if (self.header.?.e_shnum == 0) return;
-
-    const shoff = math.cast(usize, self.header.?.e_shoff) orelse return error.Overflow;
-    const shnum = math.cast(usize, self.header.?.e_shnum) orelse return error.Overflow;
-    const shsize = shnum * @sizeOf(elf.Elf64_Shdr);
-    if (file_size < offset + shoff or file_size < offset + shoff + shsize) {
+    if (hdr.shentsize != @as(usize, if (hdr.is_64) @sizeOf(elf.Elf64_Shdr) else @sizeOf(elf.Elf32_Shdr)) or
+        hdr.shstrndx >= hdr.shnum)
+        return diags.failParse(path, "invalid section header layout", .{});
+    const shoff = hdr.shoff;
+    const shsize = @as(u64, hdr.shnum) * hdr.shentsize;
+    if (offset > file_size or shoff > file_size - offset or shsize > file_size - offset - shoff)
         return diags.failParse(path, "corrupt header: section header table extends past the end of file", .{});
-    }
 
     const shdrs_buffer = try Elf.preadAllAlloc(gpa, io, handle, offset + shoff, shsize);
     defer gpa.free(shdrs_buffer);
-    const shdrs = @as([*]align(1) const elf.Elf64_Shdr, @ptrCast(shdrs_buffer.ptr))[0..shnum];
-    try self.shdrs.appendUnalignedSlice(gpa, shdrs);
+    const shdrs = try self.shdrs.addManyAsSlice(gpa, hdr.shnum);
+    var sections = Io.Reader.fixed(shdrs_buffer);
+    for (shdrs) |*shdr| shdr.* = try elf.takeSectionHeader(&sections, hdr.is_64, hdr.endian);
 
     for (self.shdrs.items) |shdr| {
         if (shdr.sh_type != elf.SHT_NOBITS) {
-            if (file_size < offset + shdr.sh_offset or file_size < offset + shdr.sh_offset + shdr.sh_size) {
+            if (shdr.sh_offset > file_size - offset or shdr.sh_size > file_size - offset - shdr.sh_offset) {
                 return diags.failParse(path, "corrupt section: extends past the end of file", .{});
             }
         }
     }
 
-    const shstrtab = try self.preadShdrContentsAlloc(gpa, io, handle, self.header.?.e_shstrndx);
+    const shstrtab = try self.preadShdrContentsAlloc(gpa, io, handle, hdr.shstrndx);
     defer gpa.free(shstrtab);
     for (self.shdrs.items) |shdr| {
         if (shdr.sh_name >= shstrtab.len) {
@@ -189,18 +192,33 @@ pub fn parseCommon(
 
         const raw_symtab = try self.preadShdrContentsAlloc(gpa, io, handle, index);
         defer gpa.free(raw_symtab);
-        const nsyms = math.divExact(usize, raw_symtab.len, @sizeOf(elf.Elf64_Sym)) catch {
+        const sym_size: usize = if (hdr.is_64) @sizeOf(elf.Elf64_Sym) else @sizeOf(elf.Elf32_Sym);
+        const nsyms = math.divExact(usize, raw_symtab.len, sym_size) catch {
             return diags.failParse(path, "symbol table not evenly divisible", .{});
         };
-        const symtab = @as([*]align(1) const elf.Elf64_Sym, @ptrCast(raw_symtab.ptr))[0..nsyms];
+        if (shdr.sh_info > nsyms or shdr.sh_link >= shdrs.len or shdr.sh_entsize != sym_size)
+            return diags.failParse(path, "invalid symbol table layout", .{});
+        var symbols_reader = Io.Reader.fixed(raw_symtab);
 
         const strtab_bias = @as(u32, @intCast(self.strtab.items.len));
         const strtab = try self.preadShdrContentsAlloc(gpa, io, handle, shdr.sh_link);
         defer gpa.free(strtab);
         try self.strtab.appendSlice(gpa, strtab);
 
-        try self.symtab.ensureUnusedCapacity(gpa, symtab.len);
-        for (symtab) |sym| {
+        try self.symtab.ensureUnusedCapacity(gpa, nsyms);
+        for (0..nsyms) |_| {
+            const sym: elf.Elf64_Sym = if (hdr.is_64)
+                try symbols_reader.takeStruct(elf.Elf64_Sym, hdr.endian)
+            else widen: {
+                const narrow = try symbols_reader.takeStruct(elf.Elf32_Sym, hdr.endian);
+                var wide: elf.Elf64_Sym = undefined;
+                inline for (@typeInfo(elf.Elf64_Sym).@"struct".field_names) |name|
+                    @field(wide, name) = @field(narrow, name);
+                break :widen wide;
+            };
+            if (sym.st_name >= strtab.len or
+                (sym.st_name == 0 and sym.st_type() == elf.STT_SECTION and sym.st_shndx >= shdrs.len))
+                return diags.failParse(path, "invalid symbol name or section", .{});
             const out_sym = self.symtab.addOneAssumeCapacity();
             out_sym.* = sym;
             out_sym.st_name = if (sym.st_name == 0 and sym.st_type() == elf.STT_SECTION)

@@ -936,6 +936,16 @@ fn elfLink(lld: *Lld, arena: Allocator) !void {
 
         if (base.gc_sections) {
             try argv.append("--gc-sections");
+            if (is_exe_or_dyn_lib and comp.config.debug_format != .strip) {
+                // LLD selects the discarded relocation value by input section.
+                const marker = link.File.Elf.DiscardedCode;
+                inline for (marker.sections) |section| {
+                    try argv.appendSlice(&.{
+                        "-z",
+                        std.fmt.comptimePrint("dead-reloc-in-nonalloc=.{s}=0x{x}", .{ @tagName(section), marker.address }),
+                    });
+                }
+            }
         }
 
         if (base.print_gc_sections) {

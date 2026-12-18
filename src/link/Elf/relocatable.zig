@@ -159,6 +159,27 @@ pub fn flushObject(elf_file: *Elf, comp: *Compilation) !void {
 
     if (diags.hasErrors()) return error.AlreadyReported;
 
+    if (elf_file.preserveObject()) {
+        if (elf_file.zigObjectPtr() != null or elf_file.objects.items.len != 1)
+            return diags.fail("the original ELF linker can only preserve a single object for {s}", .{@tagName(elf_file.getTarget().cpu.arch)});
+
+        const object = elf_file.file(elf_file.objects.items[0]).?.object;
+        const input = elf_file.fileHandle(object.file_handle);
+        const output = elf_file.base.file.?;
+        const size = math.cast(usize, (try input.stat(comp.io)).size) orelse return error.Overflow;
+        var reader = input.reader(comp.io, &.{});
+        var buffer: [16 * 1024]u8 = undefined;
+        var writer = output.writer(comp.io, &buffer);
+        const copied = writer.interface.sendFileAll(&reader, .limited(size)) catch |err| switch (err) {
+            error.ReadFailed => return reader.err.?,
+            error.WriteFailed => return writer.err.?,
+        };
+        if (copied != size) return error.InputOutput;
+        writer.interface.flush() catch return writer.err.?;
+        try output.setLength(comp.io, size);
+        return;
+    }
+
     // Now, we are ready to resolve the symbols across all input files.
     // We will first resolve the files in the ZigObject, next in the parsed
     // input Object files.

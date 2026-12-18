@@ -277,6 +277,29 @@ pub fn hasLlvmSupport(target: *const std.Target, ofmt: std.Target.ObjectFormat) 
     };
 }
 
+/// CPU families with relocation handlers in the original ELF linker.
+/// The object format alone does not imply a working final link.
+pub const ElfRelocationBackend = enum {
+    x86_64,
+    aarch64,
+    riscv64,
+
+    pub fn forTarget(target: *const std.Target) ?ElfRelocationBackend {
+        // The original linker's relocation handlers consume ELF64 records.
+        if (target.ptrBitWidth() != 64) return null;
+        return forArch(target.cpu.arch);
+    }
+
+    pub fn forArch(arch: std.Target.Cpu.Arch) ?ElfRelocationBackend {
+        return switch (arch) {
+            .x86_64 => .x86_64,
+            .aarch64, .aarch64_be => .aarch64,
+            .riscv64, .riscv64be => .riscv64,
+            else => null,
+        };
+    }
+};
+
 /// The set of targets that Zig supports using LLD to link for.
 pub fn hasLldSupport(ofmt: std.Target.ObjectFormat) bool {
     return switch (ofmt) {

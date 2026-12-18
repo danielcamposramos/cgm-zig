@@ -1,4 +1,20 @@
 pub const Atom = @import("Elf/Atom.zig");
+pub const RelocationBackend = target_util.ElfRelocationBackend;
+
+/// DWARF can store a code address directly in a DIE or indirectly in
+/// the address table. The ELF writers agree on the marker for both.
+/// Zero can be a real low_pc. A legacy range selector has other rules.
+pub const DiscardedCode = struct {
+    pub const sections = [_]std.debug.Dwarf.Section.Id{ .debug_info, .debug_addr };
+    pub const address: u64 = math.maxInt(u64);
+
+    pub fn holdsAddress(name: []const u8) bool {
+        inline for (sections) |section| {
+            if (mem.eql(u8, name, "." ++ @tagName(section))) return true;
+        }
+        return false;
+    }
+};
 
 base: link.File,
 zig_object: ?*ZigObject,
@@ -706,6 +722,12 @@ pub fn allocateChunk(self: *Elf, args: struct {
     return res;
 }
 
+/// A single relocatable file already has its own relocation records.
+/// Rebuilding it with a backend that cannot interpret them would lose data.
+pub fn preserveObject(self: *const Elf) bool {
+    return self.base.isObject() and RelocationBackend.forTarget(self.getTarget()) == null;
+}
+
 pub fn loadInput(self: *Elf, input: link.Input) !void {
     const comp = self.base.comp;
     const gpa = comp.gpa;
@@ -727,6 +749,9 @@ pub fn loadInput(self: *Elf, input: link.Input) !void {
             .dso => |dso| try argv.append(gpa, try dso.path.toString(comp.arena)),
         }
     }
+
+    if (self.preserveObject() and input != .object)
+        return diags.fail("the original ELF linker can only preserve a single object for {s}", .{@tagName(target.cpu.arch)});
 
     switch (input) {
         .res => unreachable,
@@ -1070,7 +1095,14 @@ fn parseObject(self: *Elf, obj: link.Input.Object) !void {
 
     const object = self.file(index).?.object;
     try object.parseCommon(gpa, io, diags, obj.path, handle, target);
-    if (!self.base.isStaticLib()) {
+    if (self.preserveObject()) {
+        if (debug_fmt_strip) {
+            for (object.shdrs.items) |shdr| {
+                if (mem.startsWith(u8, object.getString(shdr.sh_name), ".debug_"))
+                    return diags.failParse(obj.path, "the original ELF linker cannot strip this object for {s}", .{@tagName(target.cpu.arch)});
+            }
+        }
+    } else if (!self.base.isStaticLib()) {
         try object.parse(gpa, io, diags, obj.path, handle, target, debug_fmt_strip, default_sym_version);
     }
 }
@@ -3511,7 +3543,7 @@ fn sortRelaDyn(self: *Elf) void {
         fn rank(rel: elf.Elf64_Rela, ctx: *Elf) u2 {
             const cpu_arch = ctx.getTarget().cpu.arch;
             const r_type = rel.r_type();
-            const r_kind = relocation.decode(r_type, cpu_arch).?;
+            const r_kind = relocation.decode(r_type, RelocationBackend.forArch(cpu_arch).?).?;
             return switch (r_kind) {
                 .rel => 0,
                 .irel => 2,
@@ -4045,10 +4077,13 @@ pub fn getTarget(self: *const Elf) *const std.Target {
 }
 
 fn requiresThunks(self: Elf) bool {
-    return switch (self.getTarget().cpu.arch) {
-        .aarch64, .aarch64_be => true,
-        .x86_64, .riscv64, .riscv64be => false,
-        else => @panic("TODO unimplemented architecture"),
+    const backend = RelocationBackend.forTarget(self.getTarget()) orelse {
+        assert(self.base.isRelocatable());
+        return false;
+    };
+    return switch (backend) {
+        .aarch64 => true,
+        .x86_64, .riscv64 => false,
     };
 }
 

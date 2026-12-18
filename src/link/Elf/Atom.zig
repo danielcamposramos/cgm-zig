@@ -76,13 +76,10 @@ pub fn debugTombstoneValue(self: Atom, target: Symbol, elf_file: *Elf) ?u64 {
     if (dropped) |atom_ptr| if (atom_ptr.alive) return null;
     const atom_name = self.name(elf_file);
     if (!mem.startsWith(u8, atom_name, ".debug")) return null;
-    // A low_pc of zero with a nonzero length would describe a real range.
-    // DWARF issue 200609.1 reserves the all-ones address for discarded
-    // code. Legacy range-list selectors below have a different meaning.
     if (dropped) |atom_ptr| {
-        if (mem.eql(u8, atom_name, ".debug_info") and
+        if (Elf.DiscardedCode.holdsAddress(atom_name) and
             atom_ptr.inputShdr(elf_file).sh_flags & elf.SHF_EXECINSTR != 0)
-            return std.math.maxInt(u64);
+            return Elf.DiscardedCode.address;
     }
     return if (mem.eql(u8, atom_name, ".debug_loc") or mem.eql(u8, atom_name, ".debug_ranges")) 1 else 0;
 }
@@ -306,13 +303,14 @@ pub fn scanRelocsRequiresCode(self: Atom, elf_file: *Elf) bool {
 
 pub fn scanRelocs(self: Atom, elf_file: *Elf, code: ?[]const u8, undefs: anytype) RelocError!void {
     const cpu_arch = elf_file.getTarget().cpu.arch;
+    const backend = Elf.RelocationBackend.forArch(cpu_arch) orelse return error.UnsupportedCpuArch;
     const file_ptr = self.file(elf_file).?;
     const rels = self.relocs(elf_file);
 
     var has_reloc_errors = false;
     var it = RelocsIterator{ .relocs = rels };
     while (it.next()) |rel| {
-        const r_kind = relocation.decode(rel.r_type(), cpu_arch);
+        const r_kind = relocation.decode(rel.r_type(), backend);
         if (r_kind == .none) continue;
 
         const symbol_ref = file_ptr.resolveSymbol(rel.r_sym(), elf_file);
@@ -348,20 +346,11 @@ pub fn scanRelocs(self: Atom, elf_file: *Elf, code: ?[]const u8, undefs: anytype
 
         // While traversing relocations, mark symbols that require special handling such as
         // pointer indirection via GOT, or a stub trampoline via PLT.
-        switch (cpu_arch) {
-            .x86_64 => x86_64.scanReloc(self, elf_file, rel, symbol, code, &it) catch |err| switch (err) {
+        switch (backend) {
+            inline else => |selected| @field(Atom, @tagName(selected)).scanReloc(self, elf_file, rel, symbol, code, &it) catch |err| switch (err) {
                 error.RelocFailure => has_reloc_errors = true,
                 else => |e| return e,
             },
-            .aarch64, .aarch64_be => aarch64.scanReloc(self, elf_file, rel, symbol, code, &it) catch |err| switch (err) {
-                error.RelocFailure => has_reloc_errors = true,
-                else => |e| return e,
-            },
-            .riscv64, .riscv64be => riscv.scanReloc(self, elf_file, rel, symbol, code, &it) catch |err| switch (err) {
-                error.RelocFailure => has_reloc_errors = true,
-                else => |e| return e,
-            },
-            else => return error.UnsupportedCpuArch,
         }
     }
     if (has_reloc_errors) return error.RelocFailure;
@@ -627,13 +616,14 @@ pub fn resolveRelocsAlloc(self: Atom, elf_file: *Elf, code: []u8) RelocError!voi
     relocs_log.debug("0x{x}: {s}", .{ self.address(elf_file), self.name(elf_file) });
 
     const cpu_arch = elf_file.getTarget().cpu.arch;
+    const backend = Elf.RelocationBackend.forArch(cpu_arch) orelse return error.UnsupportedCpuArch;
     const file_ptr = self.file(elf_file).?;
 
     const rels = self.relocs(elf_file);
     var it = RelocsIterator{ .relocs = rels };
     var has_reloc_errors = false;
     while (it.next()) |rel| {
-        const r_kind = relocation.decode(rel.r_type(), cpu_arch);
+        const r_kind = relocation.decode(rel.r_type(), backend);
         if (r_kind == .none) continue;
 
         const target_ref = file_ptr.resolveSymbol(rel.r_sym(), elf_file);
@@ -669,29 +659,13 @@ pub fn resolveRelocsAlloc(self: Atom, elf_file: *Elf, code: []u8) RelocError!voi
 
         const args = ResolveArgs{ P, A, S, GOT, G, TP, DTP };
 
-        switch (cpu_arch) {
-            .x86_64 => x86_64.resolveRelocAlloc(self, elf_file, rel, target, args, &it, code) catch |err| switch (err) {
-                error.RelocFailure,
-                error.RelaxFailure,
-                => has_reloc_errors = true,
-                else => |e| return e,
-            },
-            .aarch64, .aarch64_be => aarch64.resolveRelocAlloc(self, elf_file, rel, target, args, &it, code) catch |err| switch (err) {
-                error.RelocFailure,
-                error.RelaxFailure,
-                error.UnexpectedRemainder,
-                error.DivisionByZero,
-                => has_reloc_errors = true,
-                else => |e| return e,
-            },
-            .riscv64, .riscv64be => riscv.resolveRelocAlloc(self, elf_file, rel, target, args, &it, code) catch |err| switch (err) {
-                error.RelocFailure,
-                error.RelaxFailure,
-                => has_reloc_errors = true,
-                else => |e| return e,
-            },
-            else => return error.UnsupportedCpuArch,
-        }
+        const result: (RelocError || error{ UnexpectedRemainder, DivisionByZero })!void = switch (backend) {
+            inline else => |selected| @field(Atom, @tagName(selected)).resolveRelocAlloc(self, elf_file, rel, target, args, &it, code),
+        };
+        result catch |err| switch (err) {
+            error.RelocFailure, error.RelaxFailure, error.UnexpectedRemainder, error.DivisionByZero => has_reloc_errors = true,
+            else => |e| return e,
+        };
     }
 
     if (has_reloc_errors) return error.RelaxFailure;
@@ -803,13 +777,14 @@ pub fn resolveRelocsNonAlloc(self: Atom, elf_file: *Elf, code: []u8, undefs: any
     relocs_log.debug("0x{x}: {s}", .{ self.address(elf_file), self.name(elf_file) });
 
     const cpu_arch = elf_file.getTarget().cpu.arch;
+    const backend = Elf.RelocationBackend.forArch(cpu_arch) orelse return error.UnsupportedCpuArch;
     const file_ptr = self.file(elf_file).?;
 
     const rels = self.relocs(elf_file);
     var has_reloc_errors = false;
     var it = RelocsIterator{ .relocs = rels };
     while (it.next()) |rel| {
-        const r_kind = relocation.decode(rel.r_type(), cpu_arch);
+        const r_kind = relocation.decode(rel.r_type(), backend);
         if (r_kind == .none) continue;
 
         const r_offset = std.math.cast(usize, rel.r_offset) orelse return error.Overflow;
@@ -862,20 +837,11 @@ pub fn resolveRelocsNonAlloc(self: Atom, elf_file: *Elf, code: []u8, undefs: any
             target.name(elf_file),
         });
 
-        switch (cpu_arch) {
-            .x86_64 => x86_64.resolveRelocNonAlloc(self, elf_file, rel, target, args, code[r_offset..]) catch |err| switch (err) {
+        switch (backend) {
+            inline else => |selected| @field(Atom, @tagName(selected)).resolveRelocNonAlloc(self, elf_file, rel, target, args, code[r_offset..]) catch |err| switch (err) {
                 error.RelocFailure => has_reloc_errors = true,
                 else => |e| return e,
             },
-            .aarch64, .aarch64_be => aarch64.resolveRelocNonAlloc(self, elf_file, rel, target, args, code[r_offset..]) catch |err| switch (err) {
-                error.RelocFailure => has_reloc_errors = true,
-                else => |e| return e,
-            },
-            .riscv64, .riscv64be => riscv.resolveRelocNonAlloc(self, elf_file, rel, target, args, code[r_offset..]) catch |err| switch (err) {
-                error.RelocFailure => has_reloc_errors = true,
-                else => |e| return e,
-            },
-            else => return error.UnsupportedCpuArch,
         }
     }
 
@@ -1773,7 +1739,7 @@ const aarch64 = struct {
     const util = @import("../aarch64.zig");
 };
 
-const riscv = struct {
+const riscv64 = struct {
     fn scanReloc(
         atom: Atom,
         elf_file: *Elf,

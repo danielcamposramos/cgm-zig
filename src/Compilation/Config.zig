@@ -130,6 +130,7 @@ pub const ResolveError = error{
     ZigLacksTargetSupport,
     EmittingBinaryRequiresLlvmLibrary,
     LldIncompatibleObjectFormat,
+    UnsupportedElfRelocationBackend,
     LldIncompatibleWithSelfHostedBackend,
     LtoRequiresLld,
     SanitizeThreadRequiresLibCpp,
@@ -458,6 +459,14 @@ pub fn resolve(options: Options) ResolveError!Config {
 
         break :b options.incremental;
     };
+
+    // Archives, object emission and semantic checks need no final image.
+    if (options.emit_bin and (options.output_mode == .Exe or is_dyn_lib) and
+        target.ofmt == .elf and !use_lld and !use_new_linker and
+        target_util.ElfRelocationBackend.forTarget(target) == null)
+    {
+        return error.UnsupportedElfRelocationBackend;
+    }
 
     const pie = b: {
         switch (options.output_mode) {
