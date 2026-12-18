@@ -55,6 +55,7 @@ const ThreadPlan = @This();
 const std = @import("std");
 const builtin = @import("builtin");
 const Zcu = @import("Zcu.zig");
+const InternPool = @import("InternPool.zig");
 
 /// The host as measured, affinity-masked. `physical` is `null` when unprobeable —
 /// UNKNOWN, never a guessed SMT ratio.
@@ -82,10 +83,8 @@ alloc_lanes: usize,
 /// `ceil(log2(max(partitions, 2)))`, the same expression `InternPool.init` uses
 /// (`InternPool.zig:6331`) on the same input.
 tid_width: u5,
-/// `(2^31 - 1) >> tid_width` — items available to each partition before patch/001's
-/// named panic fires. Checkable against `PATCH005_DOSSIER.md` §3.6. (Was `2^30` until the
-/// `CaptureValue` widening; see `index_bits`.)
-items_per_partition: u32,
+/// Inclusive local index ceiling used by the actual encoder and decoder.
+max_local_index: u32,
 
 /// True when the power-of-two round-up hit the 128-partition ceiling imposed by
 /// `Zcu.PerThread.IdBacking` being `u7`. Reported by name rather than silently clamped:
@@ -149,35 +148,13 @@ const max_partitions = @as(usize, std.math.maxInt(Zcu.PerThread.IdBacking)) + 1;
 ///
 /// A floor of 4 rather than 3 because the count is rounded up to a power of two anyway
 /// (§3.4); 4 yields `alloc lanes 2`. The cost is two extra `InternPool.locals` entries on
-/// hosts with fewer than 4 physical cores, and `items_per_partition` halving from
+/// hosts with fewer than 4 physical cores, and `max_local_index` halving from
 /// 1,073,741,823 to 536,870,911 there — still 8× the largest observed production need.
 ///
 /// This floor binds the DERIVED path only. An explicitly given `--intern-partitions=2` is
 /// still honoured, because an operator's stated number is not overridden silently — it is
 /// instead refused by name when it cannot make progress (`starvedLanes`).
 const min_derived_basis = std.math.ceilPowerOfTwoAssert(usize, Zcu.PerThread.Role.count + 1);
-
-/// The width of an `InternPool.Index` payload once the tid is shifted in.
-///
-/// **This is 31, and it was 30 until the `CaptureValue` widening landed.** The old
-/// comment here read: *"This is 30 and not 32 because `CaptureValue` confines an
-/// `Index` to `u30` — the two-bit debt patch/002 priced and declined to pay"*, and it
-/// predicted *"if that widening ever lands, this constant moves with it and every
-/// ceiling in the report doubles twice over."* The widening landed. The constant moved.
-/// The ceilings doubled **once**, not twice, and the reason is worth inheriting:
-///
-/// `CaptureValue` was the FIRST of two confiners, not the only one. `Air.Inst.Ref`
-/// (`Air.zig:1170-1176`) owns bit 31 as its interned-vs-instruction tag, and both
-/// `Ref.fromIntern` and `ShuffleOneMask` `@intCast` an `Index` down to `u31`. So
-/// freeing `CaptureValue` bought the 31st bit and the 32nd has a different owner —
-/// reclaiming it is an AIR re-representation patch, which is a separate change with a
-/// separate argument, and it is refused by name rather than taken quietly.
-///
-/// Keep this in step with `InternPool.getIndexMask` (`InternPool.zig:1598`), which the
-/// widening moved from `getIndexMask(u30)` to `getIndexMask(u31)` for `Index`. If these
-/// two ever disagree, the report line lies about the ceiling — and the ceiling is
-/// precisely the number an operator consults after meeting patch/001's named refusal.
-const index_bits = 31;
 
 /// Derives the plan from the host and the command line. Never fails: an unprobeable host
 /// falls back to exactly what the compiler did before this file existed.
@@ -284,7 +261,7 @@ fn finish(
         .partitions_saturated = partitions_saturated,
         .alloc_lanes = used -| Zcu.PerThread.Role.count,
         .tid_width = tid_width,
-        .items_per_partition = @as(u32, (1 << index_bits) - 1) >> tid_width,
+        .max_local_index = InternPool.Index.maxLocalIndex(tid_width),
     };
 }
 
@@ -365,7 +342,7 @@ pub fn report(plan: ThreadPlan) void {
         "threads: topology {s} / {d} logical{s} (probe: {t}); " ++
             "workers {d} ({s}); intern partitions {d} ({s}{s}{s}); " ++
             "alloc lanes {d} (= partitions - {d}, main + linker reserved); " ++
-            "{s} items per partition; override with -j<N> --intern-partitions=<N|logical>",
+            "maximum local index {s} per partition; override with -j<N> --intern-partitions=<N|logical>",
         .{
             physical_text,
             plan.topology.logical,
@@ -381,7 +358,7 @@ pub fn report(plan: ThreadPlan) void {
             if (plan.partitions_saturated) ", SATURATED at the u7 tid ceiling" else "",
             plan.alloc_lanes,
             Zcu.PerThread.Role.count,
-            groupDigits(plan.items_per_partition, &items_buf),
+            groupDigits(plan.max_local_index, &items_buf),
         },
     );
 }
@@ -436,7 +413,7 @@ test "ceiling table matches PATCH005_DOSSIER.md 3.6" {
         const partitions, const want_width, const want_items = case;
         const plan = finish(topology, partitions, .logical, partitions, .logical, false);
         try std.testing.expectEqual(want_width, plan.tid_width);
-        try std.testing.expectEqual(want_items, plan.items_per_partition);
+        try std.testing.expectEqual(want_items, plan.max_local_index);
         try std.testing.expectEqual(partitions - 2, plan.alloc_lanes);
     }
 }
@@ -451,7 +428,7 @@ test "the -j1 floor is honoured, not lowered" {
     try std.testing.expectEqual(@as(usize, 2), plan.partitions);
     try std.testing.expect(plan.partitions_floored);
     try std.testing.expectEqual(@as(u5, 1), plan.tid_width);
-    try std.testing.expectEqual(@as(u32, 1_073_741_823), plan.items_per_partition);
+    try std.testing.expectEqual(@as(u32, 1_073_741_823), plan.max_local_index);
 }
 
 test "the worked example: 6 physical / 12 logical derives K=8" {
@@ -476,14 +453,14 @@ test "the worked example: 6 physical / 12 logical derives K=8" {
     try std.testing.expectEqual(@as(usize, 8), plan.partitions);
     try std.testing.expectEqual(@as(usize, 6), plan.alloc_lanes);
     try std.testing.expectEqual(@as(u5, 3), plan.tid_width);
-    try std.testing.expectEqual(@as(u32, 268_435_455), plan.items_per_partition);
+    try std.testing.expectEqual(@as(u32, 268_435_455), plan.max_local_index);
 
     // The stock-equivalent row of the same table, reachable by name so a regression can
     // be bisected against it: K follows logical, no round-up, and the ceiling is the one
     // the production incident hit.
     const stock = finish(topology, topology.logical, .logical, topology.logical, .logical, false);
     try std.testing.expectEqual(@as(u5, 4), stock.tid_width);
-    try std.testing.expectEqual(@as(u32, 134_217_727), stock.items_per_partition);
+    try std.testing.expectEqual(@as(u32, 134_217_727), stock.max_local_index);
 }
 
 test "the partition count saturates by name, never silently" {

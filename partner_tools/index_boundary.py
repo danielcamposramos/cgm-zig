@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the actual InternPool index wrap, capture and unwrap boundaries.
+"""Compare InternPool index, capture and comptime unit round trips.
 
 Supply the extracted Zig 0.17.1 source as --stock and a Zig 0.17.1
 compiler as --zig. Run on Linux with libc. This exercises the integer
@@ -33,6 +33,17 @@ test "internal index boundary probe" {
         pool.locals.len, pool.tid_width, @sizeOf(CaptureValue), value,
     });
     for ([_]Zcu.PerThread.Id{ .main, tid }) |owner| {
+        if (try arg("PROBE_UNIT") == 1) {
+            const id = (ComptimeUnit.Id.Unwrapped{ .tid = owner, .index = value }).wrap(&pool);
+            const raw = AnalUnit.wrap(.{ .@"comptime" = id }).toOptional();
+            const decoded = raw.unwrap().?.unwrap().@"comptime".unwrap(&pool);
+            std.debug.print("unit owner={d} packed={d} decoded={d}\n", .{
+                @backingInt(owner), @backingInt(id), decoded.index,
+            });
+            try std.testing.expectEqual(owner, decoded.tid);
+            try std.testing.expectEqual(value, decoded.index);
+            continue;
+        }
         const encoded = (Index.Unwrapped{ .tid = owner, .index = value }).wrap(&pool);
         const saved = CaptureValue.wrap(.{ .runtime = encoded });
         const decoded = saved.unwrap().runtime.unwrap(&pool);
@@ -92,21 +103,31 @@ def compile_probe(source, work, zig, options, env):
     return exe
 
 
-def check(exe, env, count, value, outcome):
-    result = subprocess.run([exe], env=dict(env, N_LOCALS=str(count), LOCAL_INDEX=str(value)),
+def check(exe, env, count, value, outcome, *, unit=False):
+    kind = "unit" if unit else "index"
+    result = subprocess.run([exe], env=dict(env, N_LOCALS=str(count), LOCAL_INDEX=str(value),
+                                            PROBE_UNIT="1" if unit else "0"),
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
-    log = exe.parent / f"{count}-{value}.log"
+    log = exe.parent / f"{kind}-{count}-{value}.log"
     log.write_bytes(result.stdout)
     output = result.stdout.decode(errors="replace")
     if outcome == "ok":
         success = result.returncode == 0 and output.count(f"decoded={value}\n") == 2
+    elif outcome in ("truncated", "old-mask"):
+        decoded = 0 if outcome == "truncated" else value // 2
+        success = (result.returncode == 1 and b"TestExpectedEqual" in result.stdout
+                   and f"unit owner=0 packed={value} decoded={decoded}\n" in output)
     else:
-        expected = {"assert": "assert(unwrapped.index <= ip.getIndexMask(u30))",
-                    "refusal": "InternPool: per-thread Index space exhausted"}[outcome]
+        expected = {
+            "assert": "assert(unwrapped.index <= ip.getIndexMask(u32))" if unit else
+                      "assert(unwrapped.index <= ip.getIndexMask(u30))",
+            "refusal": "ComptimeUnit.Id: local index" if unit else
+                       "InternPool: per-thread Index space exhausted",
+        }[outcome]
         success = result.returncode != 0 and expected in output
     if not success or f"item={value}\n" not in output:
         raise RuntimeError(f"expected {outcome} at {count}/{value}, see {log}")
-    print(exe.parent.name, count, value, outcome, "PASS", flush=True)
+    print(exe.parent.name, kind, count, value, outcome, "PASS", flush=True)
 
 
 def main():
@@ -129,7 +150,13 @@ def main():
         exe = compile_probe(source, work / name, args.zig.resolve(), options, env)
         for case in CASES[name]:
             check(exe, env, *case)
-    print("Verified", sum(map(len, CASES.values())), "boundary cases")
+        for count in (8, 12):
+            top_bit = 1 << (31 - (count - 1).bit_length())
+            check(exe, env, count, top_bit - 1, "ok", unit=True)
+            check(exe, env, count, top_bit, "truncated" if name == "stock" else "ok", unit=True)
+            check(exe, env, count, 2 * top_bit - 1, "old-mask" if name == "stock" else "ok", unit=True)
+            check(exe, env, count, 2 * top_bit, "assert" if name == "stock" else "refusal", unit=True)
+    print("Verified", sum(map(len, CASES.values())), "index cases and 16 comptime unit cases")
 
 
 if __name__ == "__main__":

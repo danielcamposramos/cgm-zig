@@ -512,12 +512,20 @@ pub const ComptimeUnit = extern struct {
 
     pub const Id = enum(u32) {
         _,
+        // AnalUnit carries its kind separately. This ID owns the whole
+        // word. Encoding and decoding must use the same local mask.
+        const Payload = @typeInfo(Id).@"enum".tag_type;
         const Unwrapped = struct {
             tid: Zcu.PerThread.Id,
             index: u32,
             fn wrap(unwrapped: Unwrapped, ip: *const InternPool) ComptimeUnit.Id {
                 assert(@backingInt(unwrapped.tid) <= ip.getTidMask());
-                assert(unwrapped.index <= ip.getIndexMask(u32));
+                if (unwrapped.index > ip.getIndexMask(Payload)) {
+                    @branchHint(.cold);
+                    std.debug.panic("ComptimeUnit.Id: local index {d} exceeds limit {d} in partition {d}", .{
+                        unwrapped.index, ip.getIndexMask(Payload), @backingInt(unwrapped.tid),
+                    });
+                }
                 return @fromBackingInt(@intCast(@shlExact(@as(u32, @backingInt(unwrapped.tid)), ip.tid_shift_32) |
                     unwrapped.index));
             }
@@ -525,7 +533,7 @@ pub const ComptimeUnit = extern struct {
         fn unwrap(id: Id, ip: *const InternPool) Unwrapped {
             return .{
                 .tid = @fromBackingInt(@intCast(@backingInt(id) >> ip.tid_shift_32 & ip.getTidMask())),
-                .index = @backingInt(id) & ip.getIndexMask(u31),
+                .index = @backingInt(id) & ip.getIndexMask(Payload),
             };
         }
 
@@ -4023,6 +4031,14 @@ pub const Item = struct {
 /// When adding a tag to this enum, consider adding a corresponding entry to
 /// `primitives` in AstGen.zig.
 pub const Index = enum(u32) {
+    /// AIR needs one bit in each word to distinguish the kind of reference.
+    pub const Payload = u31;
+
+    /// Largest zero-based local index. Worker count does not enter the mask.
+    pub fn maxLocalIndex(tid_width: u5) u32 {
+        return @as(u32, std.math.maxInt(Payload)) >> tid_width;
+    }
+
     pub const first_type: Index = .u0_type;
     pub const last_type: Index = .empty_tuple_type;
     pub const first_value: Index = .undef;
@@ -4308,7 +4324,7 @@ pub const Index = enum(u32) {
             // names a flag which no longer does the job is worse than no remedy at all.
             // The two-partition remedy must also select the serial worker mode:
             // `ThreadPlan.starvedLanes` correctly refuses two partitions at workers > 1.
-            const index_mask = ip.getIndexMask(u31);
+            const index_mask = Index.maxLocalIndex(ip.tid_width);
             if (unwrapped.index > index_mask) {
                 @branchHint(.cold);
                 std.debug.panic(
@@ -4319,7 +4335,7 @@ pub const Index = enum(u32) {
                         "compiler threads, so a wider host gets a SMALLER per-thread limit; " ++
                         "comptime analysis of one unit is serial, so it all lands in a single " ++
                         "partition. Lower `--intern-partitions` to widen each partition " ++
-                        "(`-j1 --intern-partitions=2` gives {d} items per partition, " ++
+                        "(`-j1 --intern-partitions=2` gives maximum local index {d}, " ++
                         "at the cost of fully serial compilation), or split " ++
                         "this compilation unit. NOTE: `-j` no longer moves this number -- it " ++
                         "sets the worker count, and the partition count now derives from " ++
@@ -4330,7 +4346,7 @@ pub const Index = enum(u32) {
                         index_mask,
                         @as(u32, 1) << ip.tid_width,
                         ip.tid_width,
-                        @as(u32, std.math.maxInt(u31)) >> 1,
+                        Index.maxLocalIndex(1),
                     },
                 );
             }
@@ -4379,7 +4395,7 @@ pub const Index = enum(u32) {
     pub fn unwrap(index: Index, ip: *const InternPool) Unwrapped {
         return .{
             .tid = @fromBackingInt(@intCast(@backingInt(index) >> ip.tid_shift_31 & ip.getTidMask())),
-            .index = @backingInt(index) & ip.getIndexMask(u31),
+            .index = @backingInt(index) & Index.maxLocalIndex(ip.tid_width),
         };
     }
 

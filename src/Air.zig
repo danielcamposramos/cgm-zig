@@ -1283,8 +1283,8 @@ pub const Inst = struct {
                     // ANY future widening of `InternPool.Index` past 31 bits must
                     // re-represent `Ref` first. Done in the other order, this line becomes
                     // a silent truncation in every shipped compiler.
-                    assert(@backingInt(ip_index) >> 31 == 0);
-                    return @fromBackingInt(@intCast(@as(u31, @intCast(@backingInt(ip_index)))));
+                    assert(@backingInt(ip_index) <= std.math.maxInt(InternPool.Index.Payload));
+                    return @fromBackingInt(@intCast(@as(InternPool.Index.Payload, @intCast(@backingInt(ip_index)))));
                 },
             };
         }
@@ -1493,7 +1493,7 @@ pub const VectorCmp = struct {
 /// `Index.Unwrapped.wrap` never sets bit 31. Widening `Index` past 31 bits must
 /// re-represent this struct too.
 pub const ShuffleOneMask = packed struct(u32) {
-    index: u31,
+    index: InternPool.Index.Payload,
     kind: enum(u1) { elem, value },
     pub fn elem(idx: u32) ShuffleOneMask {
         return .{ .index = @intCast(idx), .kind = .elem };
@@ -1515,6 +1515,23 @@ pub const ShuffleOneMask = packed struct(u32) {
         };
     }
 };
+
+test "compact AIR references keep both halves of a 64-bit pair independent" {
+    const Pair = packed struct(u64) { low: Inst.Ref, high: Inst.Ref };
+    try std.testing.expectEqual(4, @sizeOf(InternPool.Index));
+    try std.testing.expectEqual(4, @sizeOf(Inst.Ref));
+    try std.testing.expectEqual(8, @sizeOf(Pair));
+    const last: InternPool.Index = @fromBackingInt(0x7fff_ffff);
+    const instruction: Inst.Index = @fromBackingInt(42);
+    const pair: Pair = .{ .low = .fromIntern(last), .high = instruction.toRef() };
+    const word: u64 = @bitCast(pair);
+    try std.testing.expectEqual(@as(u64, 0x8000_002a_7fff_ffff), word);
+    const decoded: Pair = @bitCast(word);
+    try std.testing.expectEqual(last, decoded.low.toInterned().?);
+    try std.testing.expectEqual(instruction, decoded.high.toIndex().?);
+    try std.testing.expectEqual(last, ShuffleOneMask.value(.fromInterned(last)).unwrap().value);
+    try std.testing.expectEqual(Inst.Ref.none, Inst.Ref.fromIntern(.none));
+}
 
 /// Used by `Inst.Tag.shuffle_two`. Represents a mask element which either indexes into one
 /// of two runtime-known vectors, or is undefined.

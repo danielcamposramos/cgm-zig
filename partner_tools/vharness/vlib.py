@@ -665,7 +665,7 @@ REPORT_RE = re.compile(
     r"workers (?P<workers>\d+) \((?P<workers_src>[^)]+)\); "
     r"intern partitions (?P<parts>\d+) \((?P<parts_src>[^)]+)\); "
     r"alloc lanes (?P<lanes>\d+)[^;]*; "
-    r"(?P<items>[\d,]+) items per partition"
+    r"(?:maximum local index (?P<maximum>[\d,]+)|(?P<items>[\d,]+) items) per partition"
 )
 
 
@@ -689,7 +689,7 @@ def parse_report_line(stderr):
         "partitions": int(d["parts"]),
         "partitions_source": d["parts_src"],
         "alloc_lanes": int(d["lanes"]),
-        "items": int(d["items"].replace(",", "")),
+        "items": int((d["maximum"] or d["items"]).replace(",", "")),
         "raw": m.group(0),
     }
     return out
@@ -698,7 +698,7 @@ def parse_report_line(stderr):
 DEFAULT_INDEX_BITS = 30
 """The tid index-space width at the time of writing. **Not trusted.**
 
-`ThreadPlan` owns this number and it has already moved once (`index_bits`
+`InternPool.Index` owns this number and it has already moved once (`index_bits`
 30 -> 31, which doubles every published ceiling). So V1 DERIVES the width from
 the compiler's own unpinned report line via `derive_index_bits` and checks the
 other arms against that, instead of asserting a constant that a future commit
@@ -854,6 +854,10 @@ def self_test():
             "134,217,727 items per partition; override with -j<N> --intern-partitions=<N|logical>")
     p = parse_report_line(line)
     checks.append(("report line parses", p is not None and p["partitions"] == 8 and p["logical"] == 8))
+    current = line.replace("134,217,727 items", "maximum local index 268,435,455")
+    decoded = parse_report_line(current)
+    checks.append(("local index ceiling parses", decoded is not None and decoded["items"] == 268_435_455))
+    checks.append(("missing unit refused", parse_report_line(line.replace(" items per", " per")) is None))
     checks.append(("absent report line -> None (a datum, not a crash)", parse_report_line("nothing here") is None))
 
     rk = parse_rank_line("info: analysis order layered (given): 4 modules ranked, max depth 3, 1 in import cycles")

@@ -42,6 +42,7 @@ test {
     _ = @import("codegen.zig");
     _ = ThreadPlan;
     _ = Zcu.PerThread;
+    _ = @import("Air.zig");
     _ = ReportFiles;
     _ = link.MappedFile;
 }
