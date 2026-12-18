@@ -2061,6 +2061,7 @@ pub fn buildExeSubprocess(
 
 test {
     _ = Ast;
+    _ = AstGen;
     _ = AstRlAnnotate;
     _ = BuiltinFn;
     _ = Client;

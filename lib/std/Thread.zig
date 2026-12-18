@@ -301,6 +301,10 @@ pub fn getCpuCount() CpuCountError!usize {
 /// the other half, and reports UNKNOWN rather than guessing where it cannot measure.
 pub const Topology = @import("Thread/Topology.zig");
 
+test {
+    _ = Topology;
+}
+
 /// Configuration options for hints on how to spawn threads.
 pub const SpawnConfig = struct {
     // TODO compile-time call graph analysis to determine stack upper bound
