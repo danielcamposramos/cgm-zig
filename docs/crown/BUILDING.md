@@ -1,4 +1,8 @@
-# Building the fork — the recipe that worked, and every gotcha that cost a lane time
+# Building cgm-zig
+
+**For Zig 0.17.1 use [the current recipe](BUILDING_0.17.1.md).** The steps below describe the 0.16.0 bootstrap and its historical controls. Compiler options, library paths and LLVM requirements have changed.
+
+## Historical recipe for Zig 0.16.0
 
 This file exists so nobody rediscovers the same three obstacles. Each entry below
 was met by an actual build, has a negative control where one was possible, and

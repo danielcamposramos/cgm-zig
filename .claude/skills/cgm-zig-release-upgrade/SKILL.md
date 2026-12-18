@@ -1,78 +1,83 @@
 ---
 name: cgm-zig-release-upgrade
-description: AI-assisted upgrade of the cgm-zig patchset fork to the next STABLE upstream Zig release (0.17.0 or later). GATED — its first act checks ziglang.org for a stable release and refuses by name if none exists. Load when a stable 0.17.0 ships, or to review the staged upgrade design.
+description: Port the cgm-zig patch set to a newer stable Zig release. Verify the base, keep prior evidence and qualify each target separately.
 ---
 
-# cgm-zig release upgrade — a gated skill, worked when 0.17 is stable
+# cgm-zig stable upgrades
 
-<!-- This skill applies present-or-refuse to ITSELF: a skill whose time has
-     not come does not pretend to be runnable — it refuses by name, quoting
-     the policy that gates it. That is the house style, on purpose. -->
+Read `PROVENANCE.md`, `CONTRIBUTING-AI.md` and the current build and release
+records under `docs/crown`. The first stable upgrade was 0.16.0 to 0.17.1.
+The historical 0.17 preview failed during parsing, before any patch could be
+tested. Always measure the new stable version.
 
-## THE GATE — run this before anything else
+## Resolve the current baseline
+
+Run this in a complete checkout. Compare the source version with published
+stable versions. Network or parse failures leave the upstream state unknown.
 
 ```sh
-curl -s https://ziglang.org/download/index.json \
-  | python3 -c "import json,sys; d=json.load(sys.stdin); \
-ks=[k for k in d if k[0].isdigit() and not d[k].get('src',{}).get('tarball','').count('dev') and tuple(map(int,k.split('.')[:2]))>=(0,17)]; \
-print('STABLE-0.17-OR-LATER: ' + (', '.join(sorted(ks)) if ks else 'ABSENT'))"
+set -eo pipefail
+curl --fail --silent --show-error https://ziglang.org/download/index.json |
+python3 -c '
+import json, re, sys
+from pathlib import Path
+s = Path("build.zig").read_text()
+m = re.search(r"const zig_version: std\.SemanticVersion = \.\{ \.major = (\d+), \.minor = (\d+), \.patch = (\d+) \};", s)
+if not m:
+    sys.exit("Cannot identify the version in build.zig")
+current = tuple(map(int, m.groups()))
+index = json.load(sys.stdin)
+def stable(k):
+    return re.fullmatch(r"\d+\.\d+\.\d+", k) and index[k].get("src", {}).get("tarball", "").endswith("zig-" + k + ".tar.xz")
+versions = sorted(tuple(map(int, k.split("."))) for k in index if stable(k))
+if current not in versions:
+    sys.exit("Current stable base absent from index. Review source and upstream records")
+print("Current stable base", ".".join(map(str, current)))
+newer = [v for v in versions if v > current]
+if not newer:
+    sys.exit("No newer stable source published")
+print("Newer stable sources", *[".".join(map(str, v)) for v in newer])
+'
 ```
 
-**If the answer is `ABSENT`: STOP. Refuse by name:** *"REFUSE: no stable
-0.17.0 exists upstream; the fork's version policy (PROVENANCE.md, 'Version
-policy') takes releases stable-only — we do not pay conformance against a
-moving target. This skill sleeps until upstream ships."* Measured basis: the
-0.17-dev line (2026-08-20 snapshot) died on our code in under two seconds with
-65 AstGen errors of pure language churn, before ever reaching anything we
-patch.
+When there is no newer stable release, keep the existing base. Check
+sizes, SHA-256 and upstream signatures for source, bootstrap and drivers
+before use. Check the archive contents against the import, including modes
+and the renamed upstream README. Use `Upstream-Status: upstream-release`
+only on the dedicated upstream import. The ledger discovers this marker.
 
-If a stable exists: proceed phase by phase, every phase under
-`CONTRIBUTING-AI.md`'s receipt standard, end-to-end AI-assisted.
+## Measure and port
 
-## PHASE 1 — churn census (measure before touching)
+1. Record the installed version, actual executable and library, compiler
+   changes and branch tips. Use `partner_tools/fork_status.py` and
+   `partner_tools/patches_ledger.py`. Save the ledger before the new import.
+2. Measure language churn with the new upstream compiler on the patched
+   sources. Separate deliberate negative fixtures from defects. Classify
+   consumer issues independently, within the permissions for each project.
+3. For each patch, run the old reproduction against the new upstream. If
+   the upstream owner now satisfies it, retire the patch and preserve its
+   regression test. Port each remaining behavior into its current owner.
+   Measure before and after and force each check to fail on damaged input.
+   Check test discovery by name. A filter can run unrelated tests and
+   still return success.
+4. Check newly removed interfaces with the human maintainer when a consumer
+   needs a design decision. Zig 0.17 removed `@cImport`. Keep application
+   binding policy outside this compiler patch set.
+5. Keep the original source comment tree. Build both machine line modes
+   and verify syntax, mappings and diagnostics independently. Freeze
+   compiler inputs for the release and compare the embedded source id,
+   installed library and package with the same commit.
 
-AstGen the patched files and a representative consumer estate under the new
-stable (`zig ast-check` per file; batch it). Classify every error into
-mechanical classes WITH COUNTS — the shape is already known from the dev-line
-measurement: `**` retokenization (e.g. `[_]u8{0} ** 16` no longer parses with
-spaces), `@cImport` removal, plus whatever the stable adds. Output: a census
-table `class → count → files`, honest denominators, no fix yet.
+## Qualify and publish
 
-## PHASE 2 — mechanical conformance waves
+Use the same stored arguments on the prior fork, native upstream and the
+new fork. The generated graph fixture supports `--stock`. Check the output,
+one changed shared leaf, restoration and a broken edge. Record differences
+by name, including elapsed time and peak memory with host conditions. Do
+not infer a speedup from incomparable builds. Separate bootstrap, archive
+and native checks. Run the release on each advertised host.
 
-One scripted transform per churn class (anchored edits via
-`partner_tools/oracle_lib.py`; assert counts before writing), one wave per
-class, oracle receipts each (PRE errors → POST 0 for that class), negative
-control per transform (sabotage one site on a copy → the census catches it).
-
-## PHASE 3 — patchset rebase
-
-Replay each patch from `partner_tools/patches_ledger.py` onto the new base,
-per patch:
-- **Upstream fixed it?** RETIRE the patch with a contrastive note quoting the
-  upstream fix and the measurement that ours matched — the fork shrinks, as
-  PROVENANCE.md promises.
-- **Still needed?** PORT it and re-verify with its stored reproduction
-  (`partner_tools/repro.py` + the original args-file): the named panic still
-  names, the flag still emits, whatever that patch's acceptance was.
-
-## PHASE 4 — A/B acceptance
-
-Same stored args-file reproductions, old fork vs new fork, side by side:
-parity (same exit, same artifacts, comparable wall/RSS) or a NAMED divergence
-with its cause. No unexplained deltas ride.
-
-## PHASE 5 — the @cImport successor (human decision gate)
-
-0.17 removes `@cImport`; the C-header path (LLVM/clang integration and any
-patched call sites) needs the replacement mechanism. **This is an
-architecture decision reserved for the human maintainer** — this skill's job
-is to present the measured options and prices, not to choose.
-
-## Standing rules
-
-Additive and rebase-friendly throughout; every wave its own commit with
-receipts and multi-model credit; the tooling this skill will want beyond
-`partner_tools/` is the future lane's work to build — deliberately not
-sketched here, because tooling designed before the stable exists would be
-conformance against a moving target too.
+Document exact binaries, library and compiler identities, migration risks,
+untested branches, resolved merge conflicts and contributor credits. Publish
+only verified artifacts and only when authorized. Check the remote release,
+all advertised checksums and installation after moving to its final path.

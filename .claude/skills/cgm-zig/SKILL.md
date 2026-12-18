@@ -1,11 +1,11 @@
 ---
 name: cgm-zig
-description: Working in the cgm-zig fork — the AI-friendly patchset fork of Zig 0.16.0. Load this before editing, patching, verifying, or committing anything in this repository. Carries the fork's laws, the doc map, the receipt standard, and the proven workflows (repro runs, oracles, bisection, building the safe compiler).
+description: Working in the cgm-zig fork — the AI-friendly patchset fork of Zig 0.17.1. Load this before editing, patching, verifying, or committing anything in this repository. Carries the fork's laws, the doc map, the receipt standard, and the proven workflows (repro runs, oracles, bisection, building the safe compiler).
 ---
 
 # cgm-zig — working in the fork
 
-This repository is a patchset fork of Zig 0.16.0, maintained by EchoSystems AI
+This repository is a patchset fork of Zig 0.17.1, maintained by EchoSystems AI
 Studios. It exists because a real frontend bug had no lawful upstream channel
 for AI-diagnosed work — read `PROVENANCE.md` first if you are new; it is the
 why of everything here. AI partners are welcome as senior contributors:
@@ -21,7 +21,7 @@ why of everything here. AI partners are welcome as senior contributors:
   private estate in any file, commit message, or prompt here. Describe
   motivating workloads generically ("a ~1,800-module hyper-modular project").
 - **Rebase-friendly, additive-only.** Patches are minimal diffs against the
-  verbatim upstream base (the repo's root commit, checksum-anchored). New
+  verbatim upstream base (the latest checksum-anchored source import). New
   behavior hides behind new flags; stock invocations behave stock. No language
   divergence. If upstream fixes a defect we patched, our patch retires.
 - **ReleaseSafe posture.** The working compiler is built with safety checks ON.
@@ -50,7 +50,8 @@ why of everything here. AI partners are welcome as senior contributors:
 | `docs/crown/PLAN.md` | The staged roadmap (observability → tooling → cache → tiles) |
 | `docs/crown/DOCTRINE.md` | Seven design principles the fork builds by |
 | `docs/crown/INTERNALS_MAP.md` | Compiler internals map with file:line citations |
-| `docs/crown/BUILDING.md` | **Build recipe + every gotcha with its negative control. Read before any build.** |
+| `docs/crown/BUILDING_0.17.1.md` | Current release build recipe and controls |
+| `docs/crown/RELEASE_0.17.1.md` | Patch disposition, evidence and limitations |
 | `partner_tools/` | Python tooling for status, repro, oracles, patch ledger |
 
 ## Workflows (each proven in this repo's history — see the commits they cite)
@@ -81,41 +82,39 @@ names the subset, keeping all declarations resolvable. Expect saturation if
 the cause is accumulation rather than one construct — an isolation ladder
 (tiny / medium / full closure) distinguishes the two cheaply.
 
-**Build the safe compiler — read `docs/crown/BUILDING.md` FIRST.** It carries the
-full recipe and every gotcha with its negative control. The short form:
-- Plain source tarball + system LLVM (Debian: `llvm-21`, `liblld-21-dev`,
-  `libclang-21-dev` — the runtime `libclang-cpp.so` alone is NOT enough),
-  cmake + ninja, `-DCMAKE_BUILD_TYPE=RelWithDebInfo -DZIG_RELEASE_SAFE=ON`.
-  `CMAKE_BUILD_TYPE=ReleaseSafe` alone is NOT a safety selector in this fork:
-  on a fresh cache it generates ReleaseFast plus stripping. Verify the generated
-  stage3 command contains `-Doptimize=ReleaseSafe`, not `-Dstrip`.
-- **`-Ddebug-extensions` is not optional** — the crash-report machinery
-  ("Analyzing <file>") is compiled out without it, and that machinery is the
-  point of a diagnostic build.
-- **`ZIG_LIBC` is mandatory on Debian multiarch.** `zig libc` reports
-  `sys_include_dir=/usr/include`, but `asm/types.h` lives in
-  `/usr/include/x86_64-linux-gnu`, so the bundled libunwind sub-compilation
-  fails with `'asm/types.h' file not found`. Write a libc paths file with
-  `sys_include_dir=/usr/include/x86_64-linux-gnu` and export `ZIG_LIBC` — it is
-  read at `main.zig:1049` and reaches every sub-compilation. Proven by negative
-  control on the *unpatched* compiler: without it `rc=1`, with it `rc=0`.
-- **Set `ZIG_GLOBAL_CACHE_DIR` / `ZIG_LOCAL_CACHE_DIR` to repo-local `build-*/`
-  paths.** The default `~/.cache/zig` may be a symlink into another tree, and an
-  external cleaner has destroyed a lane's `/tmp` scratch mid-run. Never `/tmp`.
-- Wall time: ~8–9 min unconstrained on an idle 12-core host; **≈41 min under an
-  8-CPU `taskset` mask on a contended one.** Quote the mask with the number.
-  Respect machine courtesy.
-- **ThreadSanitizer does not build here** — `linux/scc.h` is no longer shipped by
-  Debian, and TSan asserts on the struct sizes that header provides, so a shim is
-  not lawful. Any TSan-instrumented row is UNRUNNABLE; say so by name.
+**Build the safe compiler.** Read `docs/crown/BUILDING_0.17.1.md` before
+building. `BUILDING.md` contains the older 0.16.0 work. The current bootstrap
+uses Zig 0.17.1, LLVM 22.1.8 and the matching Clang and LLD. Keep one
+repo-local build area per target. Reuse its `ZIG_LOCAL_CACHE_DIR`,
+`ZIG_GLOBAL_CACHE_DIR` and `TMPDIR` across attempts.
 
-**Type-check without building (~45 s — the cheap oracle):**
-`zig build-exe -fno-emit-bin -OReleaseSafe -lc --zig-lib-dir lib/ --dep aro
---dep build_options -Mroot=src/main.zig -Maro=lib/compiler/aro/aro.zig
--Mbuild_options=<build-*/config.zig>`. Runs on the promoted binary, works on any
-branch via `git worktree`. It proves the tree compiles and **nothing about
-behaviour**. This is how `main` was found to have been un-buildable for a full
-day without anyone meeting it.
+- Check the generated command for `-Doptimize=safe` or `-Doptimize=ReleaseSafe`.
+  CMake needs `-DZIG_RELEASE_SAFE=ON` in addition to `RelWithDebInfo`.
+  Keep `-Ddebug-extensions` and `-Dlog`. Use the symbol-bearing build for
+  debugging and the stripped safe build for distribution.
+- Check actual libc detection and run a native libunwind link. A Debian
+  bootstrap using an older driver may need a `ZIG_LIBC` override. Unset it
+  for cross builds and release validation. Never derive a system include
+  directory from an assumed architecture.
+- Use the official driver for the native build with `build --zig-lib=lib`.
+  Do not change compiler or library input files during a build. Compare
+  the installed library to the intended revision with
+  `partner_tools/verify_install.py` before testing or promoting.
+- Check sanitizer availability on the actual host. Historical header
+  incompatibilities are recorded in `docs/crown/BUILDING.md`.
+
+**Type-check without linking.** Use a matching 0.17.1 compiler and the
+generated build options for the configuration under test.
+
+```sh
+zig build-exe -j3 -fno-emit-bin -Osafe -lc --zig-lib-dir lib \
+  --dep build_options -Mroot=src/main.zig -Mbuild_options="$options"
+```
+
+This tests the selected semantic paths. Run the executable controls from
+the build guide separately. Use `graph_replay.py` for a public, repeatable
+multi-module fixture. Keep any private reproduction and its paths off
+the public tree.
 
 **Land a change:** receipts per `CONTRIBUTING-AI.md`, commit body carries
 who-did-what and any reviewer objections + resolutions,
