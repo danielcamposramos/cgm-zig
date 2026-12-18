@@ -247,7 +247,7 @@ pub fn main(init: process.Init.Minimal) !void {
         .build => {},
     }
 
-    var child_jobs: ChildJobs = .keep;
+    var child_jobs: ?ChildJobs = null;
     var step_names: std.ArrayList([]const u8) = .empty;
     var help_menu = false;
     var steps_menu = false;
@@ -2470,14 +2470,19 @@ fn prepare(
     const starting_steps = try arena.dupe(Configuration.Step.Index, step_stack.keys());
 
     var rng = std.Random.DefaultPrng.init(seed);
-    const rand: ?std.Random = if (graph.step_order == .random) rng.random() else null;
+    const order = graph.step_order orelse .layered;
+    const rand: ?std.Random = if (order == .random) rng.random() else null;
     if (rand) |r| r.shuffle(Configuration.Step.Index, starting_steps);
 
     for (starting_steps) |s| {
         try constructGraphAndCheckForDependencyLoop(maker, s, &maker.step_stack, rand);
     }
-    switch (graph.step_order) {
-        .layered => log.info("step order layered (derived): {d} steps, max depth {d}", .{ step_stack.count(), try Layered.apply(maker) }),
+    switch (order) {
+        .layered => log.info("step order layered ({s}): {d} steps, max depth {d}", .{
+            if (graph.step_order == null) "default" else "given",
+            step_stack.count(),
+            try Layered.apply(maker),
+        }),
         .random => log.info("step order random (given, seed {d})", .{seed}),
         .declared => log.info("step order declared (given)", .{}),
     }
@@ -3249,12 +3254,13 @@ fn printChildNodePrefix(stderr: Io.Terminal) !void {
 
 const ChildJobs = union(enum) { keep, share, fixed: u32 };
 
-fn resolveChildJobs(child_jobs: ChildJobs, max_jobs: ?u32) ?u32 {
+fn resolveChildJobs(request: ?ChildJobs, max_jobs: ?u32) ?u32 {
+    const child_jobs: ChildJobs = request orelse .keep;
     switch (child_jobs) {
         .keep => {
             std.log.info(
-                "child compilers: no -j passed (given: keep); each derives the whole host",
-                .{},
+                "child compilers: no -j passed ({s}: keep), each derives the whole host",
+                .{if (request == null) "default" else "given"},
             );
             return null;
         },

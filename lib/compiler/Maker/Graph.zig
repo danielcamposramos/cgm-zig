@@ -53,7 +53,8 @@ error_limit: ?u32 = null,
 max_jobs: ?u32 = null,
 /// Child compiler worker budget. Null preserves the compiler's native policy.
 child_jobs: ?u32 = null,
-step_order: StepOrder = .layered,
+/// Keep absence until scheduling so an explicit choice stays distinguishable.
+step_order: ?StepOrder = null,
 
 /// After following the steps in https://codeberg.org/ziglang/infra/src/branch/master/libc-update/glibc.md,
 /// this will be the directory $glibc-build-dir/install/glibcs
