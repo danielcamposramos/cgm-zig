@@ -20,6 +20,7 @@ top-level, collision-proof by name.
 |---|---|
 | `fork_status.py` | Toolchain, patchset-vs-base, tree state — the eyes |
 | `index_boundary.py` | Run ten intern index and sixteen compile-time ID probes against stock and patched 0.17.1 |
+| `source_locations.py` | Exercise source diagnostics, a flipped map kind, payload corruption and surplus bytes with the compiler |
 | `machine_tree_controls.py` | Verify both line modes, all generated projections, path guards and read-only behavior |
 | `const_signature_oracle.py` | Compare five independent compiler traces. Each process must report signatures |
 | `dwoid_completeness.py` | Compare emitted debug files to the compiler trace with LLVM 22 and a missing-path control |

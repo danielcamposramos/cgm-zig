@@ -144,16 +144,35 @@ pub fn parse(bytes: []const u8) Error!Map {
     if (!std.mem.eql(u8, &header.magic, &magic)) return error.NotAMap;
     if (header.version != version) return error.UnsupportedVersion;
     const path_start = @sizeOf(Header);
+    // Bound each field by what is left before adding or multiplying.
+    // The existing digest covers the path and the table, not header.kind.
+    // An identity map with a table would silently discard all its mappings.
+    if (header.source_path_len > bytes.len - path_start) return error.Truncated;
     const path_end = path_start + header.source_path_len;
-    if (path_end > bytes.len) return error.Truncated;
-    const table_end = path_end + header.line_count * @sizeOf(u32);
-    if (table_end > bytes.len) return error.Truncated;
-    if (digestOf(bytes[path_start..path_end], bytes[path_end..table_end]) != header.digest)
-        return error.Corrupt;
+    const path = bytes[path_start..path_end];
+    if (path.len == 0 or std.mem.findScalar(u8, path, 0) != null) return error.Corrupt;
+    const table = bytes[path_end..];
+    const count = table.len / @sizeOf(u32);
+    if (header.line_count > count) return error.Truncated;
+    if (header.line_count != count or table.len % @sizeOf(u32) != 0) return error.Corrupt;
+    if (digestOf(path, table) != header.digest) return error.Corrupt;
+    const kind: Kind = @fromBackingInt(header.kind);
+    const lines = std.mem.bytesAsSlice(u32, table);
+    switch (kind) {
+        .identity => if (lines.len != 0) return error.Corrupt,
+        .explicit => {
+            var previous: u32 = 0;
+            for (lines) |line| {
+                if (line <= previous) return error.Corrupt;
+                previous = line;
+            }
+        },
+        _ => return error.Corrupt,
+    }
     return .{
-        .kind = @fromBackingInt(header.kind),
-        .source_path = bytes[path_start..path_end],
-        .lines = std.mem.bytesAsSlice(u32, bytes[path_end..table_end]),
+        .kind = kind,
+        .source_path = path,
+        .lines = lines,
         .bytes = bytes,
     };
 }
@@ -162,12 +181,15 @@ pub fn parse(bytes: []const u8) Error!Map {
 /// is the ordinary case for a tree that was never rendered. A map that is
 /// PRESENT but unusable is refused by name rather than ignored: silently
 /// falling back would print a rendered-tree location as if it were source.
-pub fn load(gpa: Allocator, io: Io, rendered_abs_path: []const u8) ?Map {
-    const side = std.fmt.allocPrint(gpa, "{s}{s}", .{ rendered_abs_path, extension }) catch return null;
+pub fn load(gpa: Allocator, io: Io, rendered_abs_path: []const u8) Allocator.Error!?Map {
+    const side = try std.fmt.allocPrint(gpa, "{s}{s}", .{ rendered_abs_path, extension });
     defer gpa.free(side);
 
-    const bytes = Io.Dir.cwd().readFileAlloc(io, side, gpa, .limited(1 << 30)) catch return null;
-    errdefer gpa.free(bytes);
+    const bytes = Io.Dir.cwd().readFileAlloc(io, side, gpa, .limited(1 << 30)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => std.debug.panic("cannot read line map '{s}' ({s})", .{ side, @errorName(err) }),
+    };
 
     return parse(bytes) catch |err| std.debug.panic(
         "line map '{s}' is present but unusable ({s}). Refusing to report a source " ++
@@ -175,4 +197,66 @@ pub fn load(gpa: Allocator, io: Io, rendered_abs_path: []const u8) ?Map {
             "Re-render the machine tree, or remove the map to report rendered locations.",
         .{ side, @errorName(err) },
     );
+}
+
+test "line map preserves a source line through an explicit table" {
+    const gpa = std.testing.allocator;
+    const buf = try serialize(gpa, .explicit, "/source.zig", &.{ 3, 9, 12 });
+    defer gpa.free(buf);
+    const m = try parse(buf);
+    try std.testing.expectEqual(0, try m.sourceLine(0));
+    try std.testing.expectEqual(3, try m.sourceLine(1));
+    try std.testing.expectEqual(12, try m.sourceLine(3));
+    try std.testing.expectError(error.LineOutOfRange, m.sourceLine(4));
+    const kept = try serialize(gpa, .identity, "/source.zig", &.{});
+    defer gpa.free(kept);
+    try std.testing.expectEqual(9, try (try parse(kept)).sourceLine(9));
+}
+
+test "line map refuses a damaged kind even when the table digest survives" {
+    const gpa = std.testing.allocator;
+    const buf = try serialize(gpa, .explicit, "/source.zig", &.{ 3, 9, 12 });
+    defer gpa.free(buf);
+    const h = std.mem.bytesAsValue(Header, buf[0..@sizeOf(Header)]);
+    h.kind = @backingInt(Kind.identity);
+    try std.testing.expectError(error.Corrupt, parse(buf));
+    h.kind = std.math.maxInt(u32);
+    try std.testing.expectError(error.Corrupt, parse(buf));
+}
+
+test "line map checks counts before arithmetic and consumes the entire file" {
+    const gpa = std.testing.allocator;
+    const buf = try serialize(gpa, .explicit, "/source.zig", &.{ 3, 9, 12 });
+    defer gpa.free(buf);
+    const extended = try std.mem.concat(gpa, u8, &.{ buf, "x" });
+    defer gpa.free(extended);
+    try std.testing.expectError(error.Corrupt, parse(extended));
+    const h = std.mem.bytesAsValue(Header, buf[0..@sizeOf(Header)]);
+    h.line_count = std.math.maxInt(u32);
+    try std.testing.expectError(error.Truncated, parse(buf));
+    h.source_path_len = std.math.maxInt(u32);
+    try std.testing.expectError(error.Truncated, parse(buf));
+}
+
+test "line map refuses invalid one-based entries even with a matching digest" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u32{ &.{0}, &.{ 1, 1 }, &.{ 5, 2 } }) |lines| {
+        const buf = try serialize(gpa, .explicit, "/source.zig", lines);
+        defer gpa.free(buf);
+        try std.testing.expectError(error.Corrupt, parse(buf));
+    }
+}
+
+test "line map loading distinguishes allocation failure from an absent map" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, load(failing.allocator(), std.testing.io, "probe.zig"));
+}
+
+test "line map detects a flipped payload byte in a valid range" {
+    const gpa = std.testing.allocator;
+    const buf = try serialize(gpa, .explicit, "/source.zig", &.{ 3, 9, 12 });
+    defer gpa.free(buf);
+    const h = std.mem.bytesAsValue(Header, buf[0..@sizeOf(Header)]);
+    buf[@sizeOf(Header) + h.source_path_len] ^= 1;
+    try std.testing.expectError(error.Corrupt, parse(buf));
 }

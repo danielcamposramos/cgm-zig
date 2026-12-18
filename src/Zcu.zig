@@ -1027,9 +1027,9 @@ pub fn machineTreeSrc(
     line_0based: u32,
 ) Allocator.Error!?struct { src_path: std.zig.ErrorBundle.String, line: u32, source_line: ?std.zig.ErrorBundle.String } {
     const gpa = comp.gpa;
-    const abs = path.toAbsolute(&comp.dirs, gpa) catch return null;
+    const abs = try path.toAbsolute(&comp.dirs, gpa);
     defer gpa.free(abs);
-    const map = LineMap.load(gpa, comp.io, abs) orelse return null;
+    const map = try LineMap.load(gpa, comp.io, abs) orelse return null;
     defer map.deinit(gpa);
 
     // A map that is present but cannot answer is a NAMED failure. Reporting a
