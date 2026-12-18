@@ -3,9 +3,12 @@
 Hand-authored estate for the rung-2 (`--check-decls`) and rung-4
 (`--as-module`) proof set. The controls that consume it live in
 `partner_tools/c9_p2_controls.py`; the packet is
-`docs/crown/C9_P2_PACKET_2026-09-12.md`. **No control in this estate has
-been executed** — the estate and the manifest are authored UNEXECUTED, per
-the packet's contract.
+`docs/crown/C9_P2_PACKET_2026-09-12.md`.
+The packet preserves its original predictions. For current receipts see
+[the 0.17.1 qualification](../../../docs/crown/RELEASE_0.17.1.md).
+C9P2-27 and 28 count a valid ZON file as checked. Graph applicability
+is independent. C9P2-29 uses an undeclared edge first, then a valid member
+to test continuation. C9P2-53 requires the names and count of both tests.
 
 ## The same-cwd contract
 

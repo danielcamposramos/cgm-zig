@@ -3,13 +3,9 @@
 0.5 rungs 2 (--check-decls) and 4 (--as-module), the C9/P2 packet
 (docs/crown/C9_P2_PACKET_2026-09-12.md).
 
-HONESTLY UNEXECUTED. No control in this manifest has been run against any
-compiler binary. This file was authored under a work order that prohibited
-running the compiler; every `exit`, `stderr_has` and expected count below is
-a PREDICTION derived from reading the integrated source (src/AstCheckImports.zig,
-src/AstCheckBatch.zig, src/main.zig), not an observation. A prediction that
-is wrong is a finding about the code, and that is the point of writing the
-control down before running it.
+The original packet recorded predictions before execution. Results for a
+particular toolchain belong with its release. Run --run to measure the
+current executable and selected standard library together.
 
 Two modes:
 
@@ -115,8 +111,10 @@ def _check_union_batch(doc):
     # tolerated as absent or unknown.
     fails = []
     s = doc["summary"]
+    if s["requested"] != s["checked"] + s["failed"] + s["skipped"]:
+        fails.append("file totals disagree, graph applicability is a separate property")
     _stats_want(
-        {"requested": 5, "checked": 2, "failed": 1, "skipped": 1, "graph_not_applicable": 1},
+        {"requested": 5, "checked": 3, "failed": 1, "skipped": 1, "graph_not_applicable": 1},
         s, "summary", fails,
     )
     _stats_want(
@@ -221,7 +219,7 @@ def _check_strict_batch(doc):
 
 
 # ---------------------------------------------------------------------------
-# The control manifest. Every entry is UNEXECUTED. argv is relative to the
+# The control manifest. The argv is relative to the
 # fixture directory; expected exit codes and output fragments are predictions
 # from the integrated source, cross-checked by preflight against the graph.
 # ---------------------------------------------------------------------------
@@ -582,13 +580,13 @@ CONTROLS = [
     {
         "id": "C9P2-27",
         "rung": 3,
-        "desc": "batch denominator: requested 5 = checked 2 + failed 1 + skipped 1; the "
+        "desc": "batch denominator: requested 5 = checked 3 + failed 1 + skipped 1; the "
                 "skip is listed with its reason; the .zon member is named not-applicable; "
                 "per-file decl lines carry path attribution",
         "argv": ["ast-check", "--module-graph=graph.json", "--check-decls"] + BATCH_DENOM_FILES,
         "exit": 1,
         "stderr_has": [
-            "files: requested 5, checked 2, failed 1, skipped 1 (skips are not passes) "
+            "files: requested 5, checked 3, failed 1, skipped 1 (skips are not passes) "
             "(1 .zon file(s) not checked against --module-graph: ZON has no imports)",
             "skipped: missing_on_disk.zig: unable to open",
             "lib_a/checked_ok.zig: " + decl_line(4, validated=4),
@@ -614,15 +612,17 @@ CONTROLS = [
     {
         "id": "C9P2-29",
         "rung": "3+4",
-        "desc": "one --as-module binds ALL .zig members of a batch: the member passes "
-                "strict, the non-member fails the premise, the batch continues",
+        "desc": "one --as-module binds ALL .zig members of a batch: the non-member fails "
+                "both membership and strict imports, then the valid member passes",
+        # Alpha declares shared but does not declare broken. The non-member
+        # goes first so the successful second row also proves continuation.
         "argv": ["ast-check", "--module-graph=graph.json", "--as-module=c9p2.alpha",
-                 "lib_a/checked_ok.zig", "lib_b/wrong_binding.zig"],
+                 "lib_b/unresolved_target.zig", "lib_a/checked_ok.zig"],
         "exit": 1,
         "stderr_has": [
             "files: requested 2, checked 1, failed 1, skipped 0",
-            "--as-module premise fails: 'lib_b/wrong_binding.zig' resolves to",
-            "module 'c9p2.alpha' does not declare import 'shared'",
+            "--as-module premise fails: 'lib_b/unresolved_target.zig' resolves to",
+            "module 'c9p2.alpha' does not declare import 'broken'",
             "lib_a/checked_ok.zig: " + strict_line(2, 0, 2, 0, "c9p2.alpha", 1),
         ],
     },
@@ -1104,7 +1104,7 @@ CONTROLS = [
         "id": "C9P2-53",
         "rung": 2,
         "desc": "AstGen allocation-failure control (retained correction 13 "
-                "retires the correction-8 debt row; UNEXECUTED, like every row): "
+                "retires the correction-8 debt row): "
                 "`zig test astgen_allocation_failures.zig --zig-lib-dir "
                 "../../../lib --test-filter C9P2-53`, run from the fixture "
                 "directory, must run the fixture's two named tests ('C9P2-53: "
@@ -1124,28 +1124,16 @@ CONTROLS = [
                 "`generateWithIdentifierBindings` and additionally demands the "
                 "member-use node's exact binding fact (local/local_constant, "
                 "naming the declaration's own token) beside its nonempty ZIR. "
-                "--zig-lib-dir selects THIS checkout's authored stdlib "
-                "(correction 8's sidecar plus correction 13's staged final "
-                "transfer in AstGen.generateInner, which repairs the "
-                "pre-existing toOwnedSlice moved-instruction-slice leak), but "
-                "does not by itself prove which compiler binary was built from "
-                "it -- rebuilt-compiler identity stays the supervising "
-                "reviewer's canonical build-lock window. Required future "
-                "evidence before any green is accepted: a pre-repair red "
-                "receipt from this IDENTICAL control shape; source predicts "
-                "the ordinary helper trips MemoryLeakDetected on the "
-                "unrepaired body (instructions moved out before the "
-                "string_bytes/extra tries), but NO pre-repair red was measured "
-                "in this wave. Retired debt history (correction 8, doctrine "
-                "7): the row was NAMED PROOF DEBT because no "
-                "checkAllAllocationFailures harness reached generation in this "
-                "tree's test surface and the moved-slice leak blocked an "
-                "honest no-leak assertion; correction 13 repaired that owner "
-                "and authored the control's fixture, closing both missing "
-                "joins at source",
+                "--zig-lib-dir selects the adjacent lib tree. Record the "
+                "binary hash separately. The pre-repair red receipt is the "
+                "same two tests with an early transfer of instructions, "
+                "which must report MemoryLeakDetected.",
         "argv": ["test", "astgen_allocation_failures.zig",
                  "--zig-lib-dir", "../../../lib", "--test-filter", "C9P2-53"],
         "exit": 0,
+        "stderr_has": ["C9P2-53: generate survives every injected allocation failure",
+                       "C9P2-53: generateWithIdentifierBindings survives every injected allocation failure",
+                       "All 2 tests passed."],
         "stdout_lacks": ["MemoryLeakDetected", "SwallowedOutOfMemoryError",
                          "NondeterministicMemoryUsage"],
         "stderr_lacks": ["MemoryLeakDetected", "SwallowedOutOfMemoryError",
@@ -1238,6 +1226,13 @@ def preflight():
     check(alpha_shared == [4],
           "module 1 (c9p2.alpha) must declare 'shared' -> index 4 ONLY "
           "(C9P2-42's strict-selection premise)")
+    # C9P2-29 requires both a membership violation and an undeclared edge.
+    c29 = next(c for c in CONTROLS if c["id"] == "C9P2-29")
+    alpha = next(m for m in mods if m["fully_qualified_name"] == "c9p2.alpha")
+    check(not any(d["import_name"] == "broken" for d in alpha["deps"]) and
+          '@import("broken")' in _read(c29["argv"][-2]) and
+          c29["argv"][-1] == "lib_a/checked_ok.zig",
+          "C9P2-29 needs an undeclared import followed by the valid member")
     dupe_a_shared = [d["dep_index"] for m in mods if m["index"] == 4 for d in m["deps"]
                      if d["import_name"] == "shared"]
     check(dupe_a_shared == [5],
@@ -1511,9 +1506,7 @@ def preflight():
     # --- the manifest itself: the arity controls are part of the estate's contract ---
     check(len(CONTROLS) == 53,
           "the control manifest must hold exactly 53 controls (found %d)" % len(CONTROLS))
-    # --- retained correction 13: C9P2-53 is now the executable allocation-failure
-    #     control; the correction-8 debt row is retired, but the control stays
-    #     UNEXECUTED like every other row ---
+    # Corrections 13 and 14 require both named allocation tests.
     c53 = [c for c in CONTROLS if c["id"] == "C9P2-53"]
     check(len(c53) == 1, "exactly one C9P2-53 row (found %d)" % len(c53))
     c53 = c53[0]
@@ -1530,6 +1523,9 @@ def preflight():
     check(c53.get("exit") == 0,
           "C9P2-53 must demand exit 0 (both named tests surviving every "
           "injected allocation index)")
+    check(len([s for s in c53.get("stderr_has", []) if s.startswith("C9P2-53:")]) == 2
+          and "All 2 tests passed." in c53["stderr_has"],
+          "C9P2-53 must observe both named tests and their total")
     for red_error in ("MemoryLeakDetected", "SwallowedOutOfMemoryError",
                       "NondeterministicMemoryUsage"):
         check("stdout_lacks" in c53 and red_error in c53["stdout_lacks"] and
@@ -1537,7 +1533,7 @@ def preflight():
               "C9P2-53 must demand absence of the native red error %r on both "
               "streams" % red_error)
     for needle in ("two named tests", "pre-repair red receipt",
-                   "--zig-lib-dir", "NO pre-repair red was measured",
+                   "--zig-lib-dir",
                    "MemoryLeakDetected", "checkAllAllocationFailures"):
         check(needle in c53["desc"],
               "C9P2-53's description must name %r (the correction's claim)" % needle)
@@ -1624,11 +1620,13 @@ def run_control(zig, ctl):
     argv = [zig] + ctl["argv"]
     try:
         p = subprocess.run(argv, cwd=FIXTURES, capture_output=True, text=True, timeout=300)
-    except OSError as e:
+    except (OSError, subprocess.TimeoutExpired) as e:
         return ["could not run %r: %s" % (argv, e)]
     fails = []
     if p.returncode != ctl["exit"]:
         fails.append("exit %d, want %d" % (p.returncode, ctl["exit"]))
+        if p.stderr:
+            fails.append("stderr begins: " + p.stderr[:1000])
     for key, stream in (("stdout_has", p.stdout), ("stderr_has", p.stderr)):
         for sub in ctl.get(key, []):
             if sub not in stream:
@@ -1654,7 +1652,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--run", metavar="ZIG",
                     help="execute every control with this zig binary (cwd is forced to the "
-                         "fixture directory). The author has NOT done this; see the header.")
+                         "fixture directory).")
     ap.add_argument("--only", metavar="IDS",
                     help="comma-separated control ids to run/list (default: all)")
     args = ap.parse_args()
@@ -1699,15 +1697,14 @@ def main():
               "not passed and not failed)" % (executed - bad, executed, debt))
         return 1 if (bad or pf) else 0
 
-    print("\nmanifest: %d controls, ALL UNEXECUTED -- no exit code or output fragment "
-          "below has been observed" % len(controls))
+    print("\nmanifest: %d controls, expectations only. Use --run to measure an executable." % len(controls))
     for ctl in controls:
         print("  %s (rung %s): %s" % (ctl["id"], ctl["rung"], ctl["desc"]))
         if "debt" in ctl:
             print("      named proof debt -- no command exists for this control: %s"
                   % ctl["debt"])
             continue
-        print("      future command: zig %s" % " ".join(ctl["argv"]))
+        print("      command: zig %s" % " ".join(ctl["argv"]))
         if "render" in ctl:
             print("      rendered first by --run: %s (an absolute path varies by checkout; "
                   "the default manifest mode writes nothing)" % ctl["render"][0][0])

@@ -1,37 +1,15 @@
 //! C9P2-53 — the bounded AstGen allocation-failure control (retained
 //! correction 13; C9 P2 packet, `docs/crown/C9_P2_PACKET_2026-09-12.md`).
-//! SOURCE-AUTHORED AND UNEXECUTED: this file is the control's body; its
-//! author has not run it, and its two tests are future evidence for the
-//! retained reviewer. The future command, run from THIS directory
-//! (`partner_tools/fixtures/c9_p2`, the estate's same-cwd contract):
+//! Run from the fixture directory with the standard library under review.
 //!
 //!     zig test astgen_allocation_failures.zig --zig-lib-dir ../../../lib --test-filter C9P2-53
 //!
-//! `--zig-lib-dir ../../../lib` selects THIS checkout's authored stdlib — the
-//! one carrying retained correction 8's identifier-binding sidecar and
-//! correction 13's staged final transfer in `AstGen.generateInner` (the
-//! moved-instruction-slice leak the control would otherwise trip on). That
-//! flag alone does NOT prove the compiler binary was rebuilt from this
-//! checkout: the `zig` on PATH may be any binary, so rebuilt-compiler
-//! identity stays the supervising reviewer's canonical build-lock window,
-//! not something this control can establish.
-//!
-//! Proof shape: `std.testing.checkAllAllocationFailures`, the native
-//! exhaustive helper — never a fake allocator. It first runs the helper once
-//! with unlimited memory (recording the deterministic allocation count),
-//! then once per allocation index with exactly that allocation induced to
-//! fail. Every induced failure must surface as `error.OutOfMemory` with
-//! COMPLETE cleanup through the entry point under test; `error.MemoryLeakDetected`,
-//! `error.SwallowedOutOfMemoryError`, and `error.NondeterministicMemoryUsage`
-//! are this control's explicit RED outcomes — never caught, mapped, or
-//! skipped. The pre-repair prediction, by source reasoning over the
-//! pre-correction-13 body, is that the ordinary helper trips
-//! `MemoryLeakDetected` (the `instructions` slice moves out before the
-//! `string_bytes`/`extra` tries, so a failure after that move leaks it); NO
-//! pre-repair red was measured in this wave, and a pre-repair red receipt
-//! from this IDENTICAL control shape is required future evidence before any
-//! post-repair green is accepted, on an identified rebuilt candidate in the
-//! reviewer's canonical build-lock window.
+//! Each test uses checkAllAllocationFailures. A missing allocation error,
+//! a leak or nondeterministic behavior must fail the test. On 0.17.1 the
+//! two fallible shrinks precede the ownership transfer. To obtain a
+//! pre-repair red receipt, move the instruction slice before the shrinks
+//! in an isolated source fixture. Require MemoryLeakDetected, restore the
+//! original bytes, and run the same two tests again.
 //!
 //! The fixed source below is parsed ONCE per test, by
 //! `std.testing.allocator`, OUTSIDE the injected-allocator loop: parsing
