@@ -111,12 +111,7 @@ pub fn collect(gpa: Allocator, comp: *Compilation) Error!Ledger {
         if (tr.decl_link_ns.get(tracked)) |ns| row.link_ns += ns;
     }
 
-    var rows = try gpa.alloc(Row, by_mod.count());
-    errdefer gpa.free(rows);
-    for (by_mod.values(), 0..) |row, i| {
-        rows[i] = row;
-        rows[i].name = try gpa.dupe(u8, row.name);
-    }
+    const rows = try ownRows(gpa, by_mod.values());
     // Heaviest first: the report's first line should be the module that cost the
     // most, because that is the one a reader is looking for.
     std.mem.sort(Row, rows, {}, struct {
@@ -130,6 +125,40 @@ pub fn collect(gpa: Allocator, comp: *Compilation) Error!Ledger {
         .unattributed_decls = unattributed,
         .unattributed_sema_ns = unattributed_ns,
     };
+}
+
+fn ownRows(gpa: Allocator, sources: []const Row) Allocator.Error![]Row {
+    const rows = try gpa.alloc(Row, sources.len);
+    var owned: usize = 0;
+    errdefer {
+        for (rows[0..owned]) |row| gpa.free(row.name);
+        gpa.free(rows);
+    }
+    for (sources, rows) |row, *dest| {
+        dest.* = row;
+        dest.name = try gpa.dupe(u8, row.name);
+        owned += 1;
+    }
+    return rows;
+}
+
+test "ModuleLedger retains no partially copied rows on allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(gpa: Allocator) !void {
+            const rows = [_]Row{ .{ .name = "alpha" }, .{ .name = "beta" }, .{ .name = "gamma", .analyses = 9 } };
+            var ledger: Ledger = .{
+                .rows = try ownRows(gpa, &rows),
+                .unattributed_decls = 0,
+                .unattributed_sema_ns = 0,
+            };
+            defer ledger.deinit(gpa);
+            for (rows, ledger.rows) |source, row| {
+                try std.testing.expectEqualStrings(source.name, row.name);
+                try std.testing.expect(source.name.ptr != row.name.ptr);
+                try std.testing.expectEqual(source.analyses, row.analyses);
+            }
+        }
+    }.run, .{});
 }
 
 fn writeJsonString(w: *Io.Writer, s: []const u8) Io.Writer.Error!void {
@@ -154,8 +183,7 @@ pub fn writeJson(l: Ledger, w: *Io.Writer) Io.Writer.Error!void {
         try w.print(
             ", \"decls_total\": {d}, \"context_free\": {d}, \"context_sensitive\": {d}," ++
                 " \"analyses\": {d}, \"sema_ns\": {d}, \"codegen_ns\": {d}, \"link_ns\": {d}}}{s}\n",
-            .{ r.decls_total, r.context_free, r.context_sensitive, r.analyses,
-               r.sema_ns, r.codegen_ns, r.link_ns, if (i + 1 == l.rows.len) "" else "," },
+            .{ r.decls_total, r.context_free, r.context_sensitive, r.analyses, r.sema_ns, r.codegen_ns, r.link_ns, if (i + 1 == l.rows.len) "" else "," },
         );
     }
     try w.print(
