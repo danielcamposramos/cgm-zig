@@ -969,17 +969,24 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
         .arg => {
             const arg_vi = isel.live_values.fetchRemove(air.inst_index).?.value;
             defer arg_vi.deref(isel);
-            switch (arg_vi.parent(isel)) {
-                .unallocated, .stack_slot => if (arg_vi.hint(isel)) |arg_ra| {
-                    try arg_vi.defLiveIn(isel, arg_ra, comptime &.initFill(.free));
-                } else {
-                    var arg_part_it = arg_vi.parts(isel);
-                    while (arg_part_it.next()) |arg_part| {
-                        try arg_part.defLiveIn(isel, arg_part.hint(isel).?, comptime &.initFill(.free));
-                    }
-                },
+            const passed = switch (arg_vi.parent(isel)) {
+                .unallocated, .stack_slot => arg_vi,
                 .value, .constant => unreachable,
-                .address => |address_vi| try address_vi.defLiveIn(isel, address_vi.hint(isel).?, comptime &.initFill(.free)),
+                .address => |address_vi| address_vi,
+            };
+            if (passed.hint(isel)) |reg| {
+                try passed.defLiveIn(isel, reg, comptime &.initFill(.free));
+            } else {
+                var parts = passed.parts(isel);
+                while (parts.next()) |part| {
+                    // Stack arguments already live in the caller's frame.
+                    // Only the register case has an incoming value to bind.
+                    const reg = part.hint(isel) orelse {
+                        assert(passed.parent(isel).stack_slot.base == Register.Alias.fp);
+                        continue;
+                    };
+                    try part.defLiveIn(isel, reg, comptime &.initFill(.free));
+                }
             }
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
@@ -4519,10 +4526,12 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
         .cond_br => {
             const cond_br = isel.air.unwrapCondBr(air.inst_index);
 
-            try isel.body(cond_br.then_body);
+            // Instructions are emitted backwards. A zero bit skips the
+            // then body and enters the else body at the saved label.
+            try isel.body(cond_br.else_body);
             const else_label = isel.instructions.items.len;
             const else_live_registers = isel.live_registers;
-            try isel.body(cond_br.else_body);
+            try isel.body(cond_br.then_body);
             try isel.merge(&else_live_registers, .{});
 
             const cond_vi = try isel.use(cond_br.condition);
@@ -9518,11 +9527,24 @@ pub const Value = struct {
 
         const MemoryAccessOptions = struct {
             root_vi: Value.Index = .free,
+            /// Byte displacement from the machine address.
             offset: u64 = 0,
+            /// Byte position within root_vi, independent of the stack slot.
+            field_offset: u64 = 0,
             @"volatile": bool = false,
             split: bool = true,
             wrap: ?std.lang.Type.Int = null,
             expected_live_registers: *const LiveRegisters = &.initFill(.free),
+
+            fn subpart(opts: MemoryAccessOptions, root: Value.Index, delta: u64, last: bool) MemoryAccessOptions {
+                var child = opts;
+                child.root_vi = root;
+                child.offset += delta;
+                child.field_offset += delta;
+                if (!last) child.wrap = null;
+                if (child.wrap) |*wrap| wrap.bits = @intCast(wrap.bits - 8 * delta);
+                return child;
+            }
         };
 
         fn load(
@@ -9543,7 +9565,7 @@ pub const Value = struct {
                 const part_is_vector = part_vi.isVector(isel);
                 if (part_size > @as(@TypeOf(part_size), if (part_is_vector) 16 else 8)) {
                     if (!opts.split) return false;
-                    var subpart_it = root_vi.field(root_ty, opts.offset, part_size - 1);
+                    var subpart_it = root_vi.field(root_ty, opts.field_offset, part_size - 1);
                     _ = try subpart_it.next(isel);
                     part_it = vi.parts(isel);
                     assert(part_it.only() == null);
@@ -9597,20 +9619,7 @@ pub const Value = struct {
                 return true;
             }
             var used = false;
-            while (part_it.next()) |part_vi| used |= try part_vi.load(isel, root_ty, base_ra, .{
-                .root_vi = root_vi,
-                .offset = opts.offset + part_vi.get(isel).offset_from_parent,
-                .@"volatile" = opts.@"volatile",
-                .split = opts.split,
-                .wrap = switch (part_it.remaining) {
-                    else => null,
-                    0 => if (opts.wrap) |wrap| .{
-                        .signedness = wrap.signedness,
-                        .bits = @intCast(wrap.bits - 8 * part_vi.position(isel)[0]),
-                    } else null,
-                },
-                .expected_live_registers = opts.expected_live_registers,
-            });
+            while (part_it.next()) |part_vi| used |= try part_vi.load(isel, root_ty, base_ra, opts.subpart(root_vi, part_vi.get(isel).offset_from_parent, part_it.remaining == 0));
             return used;
         }
 
@@ -9632,7 +9641,7 @@ pub const Value = struct {
                 const part_is_vector = part_vi.isVector(isel);
                 if (part_size > @as(@TypeOf(part_size), if (part_is_vector) 16 else 8)) {
                     if (!opts.split) return;
-                    var subpart_it = root_vi.field(root_ty, opts.offset, part_size - 1);
+                    var subpart_it = root_vi.field(root_ty, opts.field_offset, part_size - 1);
                     _ = try subpart_it.next(isel);
                     part_it = vi.parts(isel);
                     assert(part_it.only() == null);
@@ -9642,20 +9651,7 @@ pub const Value = struct {
                 try isel.storeReg(part_mat.ra, part_size, base_ra, opts.offset);
                 return part_mat.finish(isel);
             }
-            while (part_it.next()) |part_vi| try part_vi.store(isel, root_ty, base_ra, .{
-                .root_vi = root_vi,
-                .offset = opts.offset + part_vi.get(isel).offset_from_parent,
-                .@"volatile" = opts.@"volatile",
-                .split = opts.split,
-                .wrap = switch (part_it.remaining) {
-                    else => null,
-                    0 => if (opts.wrap) |wrap| .{
-                        .signedness = wrap.signedness,
-                        .bits = @intCast(wrap.bits - 8 * part_vi.position(isel)[0]),
-                    } else null,
-                },
-                .expected_live_registers = opts.expected_live_registers,
-            });
+            while (part_it.next()) |part_vi| try part_vi.store(isel, root_ty, base_ra, opts.subpart(root_vi, part_vi.get(isel).offset_from_parent, part_it.remaining == 0));
         }
 
         fn mat(vi: Value.Index, isel: *Select) !void {
@@ -9828,11 +9824,7 @@ pub const Value = struct {
             }
         }
 
-        pub fn defUndef(def_vi: Value.Index, isel: *Select, root_ty: ZigType, opts: struct {
-            root_vi: Value.Index = .free,
-            offset: u64 = 0,
-            split: bool = true,
-        }) !void {
+        pub fn defUndef(def_vi: Value.Index, isel: *Select, root_ty: ZigType, opts: MemoryAccessOptions) !void {
             const root_vi = switch (opts.root_vi) {
                 _ => |root_vi| root_vi,
                 .allocating => unreachable,
@@ -9844,7 +9836,7 @@ pub const Value = struct {
                 const part_is_vector = part_vi.isVector(isel);
                 if (part_size > @as(@TypeOf(part_size), if (part_is_vector) 16 else 8)) {
                     if (!opts.split) return;
-                    var subpart_it = root_vi.field(root_ty, opts.offset, part_size - 1);
+                    var subpart_it = root_vi.field(root_ty, opts.field_offset, part_size - 1);
                     _ = try subpart_it.next(isel);
                     part_it = def_vi.parts(isel);
                     assert(part_it.only() == null);
@@ -9870,9 +9862,7 @@ pub const Value = struct {
                     } }),
                 });
             }
-            while (part_it.next()) |part_vi| try part_vi.defUndef(isel, root_ty, .{
-                .root_vi = root_vi,
-            });
+            while (part_it.next()) |part_vi| try part_vi.defUndef(isel, root_ty, opts.subpart(root_vi, part_vi.get(isel).offset_from_parent, part_it.remaining == 0));
         }
 
         pub fn liveIn(
@@ -10557,7 +10547,17 @@ pub const Value = struct {
                                     const loaded_enum = ip.loadEnumType(loaded_union.enum_tag_type);
                                     break :field_signedness ip.indexToKey(loaded_enum.int_tag_type).int_type.signedness;
                                 },
-                                .payload => null,
+                                .payload => {
+                                    // A union gives no active member here. When the request
+                                    // lies inside its payload, split that storage by the
+                                    // existing byte-array rule so every split makes progress.
+                                    if (offset >= field_begin and offset + size <= field_end) {
+                                        ty_size = field_size;
+                                        offset -= field_begin;
+                                        continue :type_key .{ .array_type = .{ .child = .u8_type, .len = field_size } };
+                                    }
+                                    break :field_signedness null;
+                                },
                             };
                             if (parts_len > 0) combine: {
                                 const prev_part = &parts[parts_len - 1];
@@ -11148,6 +11148,11 @@ pub const Value = struct {
                                         offset -= payload_offset;
                                         constant = un.val;
                                         constant_key = ip.indexToKey(constant);
+                                        // The ABI reserves room for the largest variant. A
+                                        // register can lie entirely beyond the active payload.
+                                        const payload_ty = constant_key.typeOf();
+                                        if (offset >= ZigType.fromInterned(payload_ty).abiSize(zcu))
+                                            continue :constant_key .{ .undef = payload_ty };
                                         continue :constant_key constant_key;
                                     }
                                 },
@@ -12124,24 +12129,12 @@ pub const CallAbiIterator = struct {
                 0 => unreachable,
                 1...8 => it.integer(isel, wip_vi),
                 9...16 => {
-                    var sizes: [2]u64 = @splat(0);
-                    const payload_ty: ZigType = .fromInterned(error_union_type.payload_type);
-                    {
-                        const error_set_ty: ZigType = .fromInterned(error_union_type.error_set_type);
-                        const offset = codegen.errUnionErrorOffset(payload_ty, zcu);
-                        const end = offset % 8 + error_set_ty.abiSize(zcu);
-                        const part_index: usize = @intCast(offset / 8);
-                        sizes[part_index] = @max(sizes[part_index], @min(end, 8));
-                        if (end > 8) sizes[part_index + 1] = @max(sizes[part_index + 1], end - 8);
-                    }
-                    {
-                        const offset = codegen.errUnionPayloadOffset(payload_ty, zcu);
-                        const end = offset % 8 + payload_ty.abiSize(zcu);
-                        const part_index: usize = @intCast(offset / 8);
-                        sizes[part_index] = @max(sizes[part_index], @min(end, 8));
-                        if (end > 8) sizes[part_index + 1] = @max(sizes[part_index + 1], end - 8);
-                    }
-                    it.integers(isel, wip_vi, sizes);
+                    const payload: ZigType = .fromInterned(error_union_type.payload_type);
+                    const error_set: ZigType = .fromInterned(error_union_type.error_set_type);
+                    var pair: IntegerPair = .{};
+                    pair.include(codegen.errUnionErrorOffset(payload, zcu), error_set.abiSize(zcu));
+                    pair.include(codegen.errUnionPayloadOffset(payload, zcu), payload.abiSize(zcu));
+                    it.integers(isel, wip_vi, pair.sizes);
                 },
                 else => it.indirect(isel, wip_vi),
             },
@@ -12197,32 +12190,15 @@ pub const CallAbiIterator = struct {
                     0 => unreachable,
                     1...8 => it.integer(isel, wip_vi),
                     9...16 => {
-                        var part_offset: u64 = 0;
-                        var part_sizes: [2]u64 = undefined;
-                        var parts_len: Value.PartsLen = 0;
-                        var next_field_end: u64 = 0;
-                        var field_it = loaded_struct.iterateRuntimeOrder(ip);
-                        while (part_offset < size) {
-                            const field_end = next_field_end;
-                            const next_field_begin = if (field_it.next()) |field_index| next_field_begin: {
-                                const field_ty: ZigType = .fromInterned(loaded_struct.field_types.get(ip)[field_index]);
-                                const next_field_begin = switch (loaded_struct.field_aligns.getOrNone(ip, field_index)) {
-                                    .none => field_ty.abiAlignment(zcu),
-                                    else => |field_align| field_align,
-                                }.forward(field_end);
-                                next_field_end = next_field_begin + field_ty.abiSize(zcu);
-                                break :next_field_begin next_field_begin;
-                            } else std.mem.alignForward(u64, size, 8);
-                            while (next_field_begin - part_offset >= 8) {
-                                const part_size = field_end - part_offset;
-                                part_sizes[parts_len] = part_size;
-                                assert(part_offset + part_size <= size);
-                                parts_len += 1;
-                                part_offset = next_field_begin;
-                            }
+                        var pair: IntegerPair = .{};
+                        const offsets = loaded_struct.field_offsets.get(ip);
+                        const types = loaded_struct.field_types.get(ip);
+                        var fields = loaded_struct.iterateRuntimeOrder(ip);
+                        while (fields.next()) |field| {
+                            const field_ty: ZigType = .fromInterned(types[field]);
+                            pair.include(offsets[field], field_ty.abiSize(zcu));
                         }
-                        assert(parts_len == part_sizes.len);
-                        it.integers(isel, wip_vi, part_sizes);
+                        it.integers(isel, wip_vi, pair.sizes);
                     },
                     else => it.indirect(isel, wip_vi),
                 }
@@ -12240,32 +12216,18 @@ pub const CallAbiIterator = struct {
                     0 => unreachable,
                     1...8 => it.integer(isel, wip_vi),
                     9...16 => {
-                        var part_offset: u64 = 0;
-                        var part_sizes: [2]u64 = undefined;
-                        var parts_len: Value.PartsLen = 0;
-                        var next_field_end: u64 = 0;
-                        var field_index: usize = 0;
-                        while (part_offset < size) {
-                            const field_end = next_field_end;
-                            const next_field_begin = while (field_index < tuple_type.types.len) {
-                                defer field_index += 1;
-                                if (tuple_type.values.get(ip)[field_index] != .none) continue;
-                                const field_ty: ZigType = .fromInterned(tuple_type.types.get(ip)[field_index]);
-                                const next_field_begin = field_ty.abiAlignment(zcu).forward(field_end);
-                                next_field_end = next_field_begin + field_ty.abiSize(zcu);
-                                break next_field_begin;
-                            } else std.mem.alignForward(u64, size, 8);
-                            while (next_field_begin - part_offset >= 8) {
-                                const part_size = @min(field_end - part_offset, 8);
-                                part_sizes[parts_len] = part_size;
-                                assert(part_offset + part_size <= size);
-                                parts_len += 1;
-                                part_offset += part_size;
-                                if (part_offset >= field_end) part_offset = next_field_begin;
-                            }
+                        var pair: IntegerPair = .{};
+                        var offset: u64 = 0;
+                        for (tuple_type.types.get(ip), tuple_type.values.get(ip)) |field, val| {
+                            if (val != .none) continue;
+                            const field_ty: ZigType = .fromInterned(field);
+                            if (!field_ty.hasRuntimeBits(zcu)) continue;
+                            offset = field_ty.abiAlignment(zcu).forward(offset);
+                            const len = field_ty.abiSize(zcu);
+                            pair.include(offset, len);
+                            offset += len;
                         }
-                        assert(parts_len == part_sizes.len);
-                        it.integers(isel, wip_vi, part_sizes);
+                        it.integers(isel, wip_vi, pair.sizes);
                     },
                     else => it.indirect(isel, wip_vi),
                 }
@@ -12284,22 +12246,10 @@ pub const CallAbiIterator = struct {
                     1...8 => it.integer(isel, wip_vi),
                     9...16 => {
                         const union_layout = ZigType.getUnionLayout(loaded_union, zcu);
-                        var sizes: [2]u64 = @splat(0);
-                        {
-                            const offset = union_layout.tagOffset();
-                            const end = offset % 8 + union_layout.tag_size;
-                            const part_index: usize = @intCast(offset / 8);
-                            sizes[part_index] = @max(sizes[part_index], @min(end, 8));
-                            if (end > 8) sizes[part_index + 1] = @max(sizes[part_index + 1], end - 8);
-                        }
-                        {
-                            const offset = union_layout.payloadOffset();
-                            const end = offset % 8 + union_layout.payload_size;
-                            const part_index: usize = @intCast(offset / 8);
-                            sizes[part_index] = @max(sizes[part_index], @min(end, 8));
-                            if (end > 8) sizes[part_index + 1] = @max(sizes[part_index + 1], end - 8);
-                        }
-                        it.integers(isel, wip_vi, sizes);
+                        var pair: IntegerPair = .{};
+                        pair.include(union_layout.tagOffset(), union_layout.tag_size);
+                        pair.include(union_layout.payloadOffset(), union_layout.payload_size);
+                        it.integers(isel, wip_vi, pair.sizes);
                     },
                     else => it.indirect(isel, wip_vi),
                 }
@@ -12426,9 +12376,21 @@ pub const CallAbiIterator = struct {
         return common_fdt;
     }
 
-    const Spec = struct {
-        offset: u64,
-        size: u64,
+    /// The ABI splits an aggregate at register boundaries. One field can
+    /// occupy both registers, or several fields can share a register.
+    const IntegerPair = struct {
+        sizes: [2]u64 = @splat(0),
+
+        fn include(pair: *IntegerPair, offset: u64, len: u64) void {
+            if (len == 0) return;
+            const end = offset + len;
+            assert(end <= 16);
+            inline for (0..2) |i| {
+                const start = 8 * i;
+                if (offset < start + 8 and end > start)
+                    pair.sizes[i] = @max(pair.sizes[i], @min(end - start, 8));
+            }
+        }
     };
 
     fn stack(it: *CallAbiIterator, isel: *Select, wip_vi: Value.Index) void {
@@ -12471,7 +12433,11 @@ pub const CallAbiIterator = struct {
             @backingInt(it.ngrn),
             2,
         )));
-        if (it.ngrn == ngrn_end) return it.stack(isel, wip_vi);
+        // AAPCS64 C.11-C.13 require space for the entire argument.
+        if (@backingInt(ngrn_end) - @backingInt(it.ngrn) < part_sizes.len) {
+            it.ngrn = ngrn_end;
+            return it.stack(isel, wip_vi);
+        }
         wip_vi.setParts(isel, part_sizes.len);
         for (0.., part_sizes) |part_index, part_size|
             it.integer(isel, wip_vi.addPart(isel, 8 * part_index, part_size));

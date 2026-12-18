@@ -5,12 +5,19 @@ pub const encoding = @import("aarch64/encoding.zig");
 pub const Mir = @import("aarch64/Mir.zig");
 pub const Select = @import("aarch64/Select.zig");
 
-pub fn legalizeFeatures(_: *const std.Target) *const Air.Legalize.Features {
-    return comptime &.initMany(&.{
+pub fn legalizeFeatures(target: *const std.Target) *const Air.Legalize.Features {
+    const common = [_]Air.Legalize.Feature{
         .expand_bit_cast_safe,
         .expand_array_splat,
         .expand_array_to_vector,
-    });
+        .expand_packed_aggregate_init,
+        .expand_packed_agg_field_val,
+    };
+    // The shared pointer transformations currently require little endian.
+    return switch (target.cpu.arch.endian()) {
+        .big => comptime &.initMany(&common),
+        .little => comptime &.initMany(&(common ++ .{ .expand_packed_load, .expand_packed_store })),
+    };
 }
 
 pub fn generate(
