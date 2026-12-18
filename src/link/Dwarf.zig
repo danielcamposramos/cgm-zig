@@ -39,6 +39,9 @@ mods: std.array_hash_map.Auto(*Module, ModInfo),
 values: std.ArrayList(struct { Unit.Index, Entry.Index }),
 navs: std.array_hash_map.Auto(InternPool.Nav.Index, Entry.Index),
 decls: std.array_hash_map.Auto(InternPool.TrackedInst.Index, Entry.Index),
+/// One captured source declaration can produce several DWARF tags. Reserve
+/// the per-tag slots only for declarations inside captured namespaces.
+captured_decls: std.array_hash_map.Auto(InternPool.TrackedInst.Index, [AbbrevCode.bindings.specs.len]Entry.Index.Optional),
 
 debug_abbrev: DebugAbbrev,
 debug_aranges: DebugAranges,
@@ -2221,11 +2224,7 @@ pub const WipNav = struct {
 
     fn declCommon(
         wip_nav: *WipNav,
-        abbrev_code: struct {
-            decl: AbbrevCode,
-            decl_specification: AbbrevCode,
-            decl_instance: AbbrevCode,
-        },
+        abbrev_code: AbbrevCode,
         nav: *const InternPool.Nav,
         file: Zcu.File.Index,
         decl: *const std.zig.Zir.Inst.Declaration.Unwrapped,
@@ -2237,60 +2236,42 @@ pub const WipNav = struct {
 
         const orig_entry = wip_nav.entry;
         defer wip_nav.entry = orig_entry;
-        const parent_type, const is_specification = if (nav.analysis) |analysis| parent_info: {
+        var binding: ?AbbrevCode.Binding = null;
+        const parent_type: ?Type = if (nav.analysis) |analysis| parent_info: {
             const parent_type: Type = .fromInterned(zcu.namespacePtr(analysis.namespace).owner_type);
-            const decl_gop = try dwarf.decls.getOrPut(dwarf.gpa, analysis.zir_index);
-            errdefer _ = if (!decl_gop.found_existing) dwarf.decls.pop();
-            const was_specification = decl_gop.found_existing and
-                switch (try dwarf.debug_info.declAbbrevCode(wip_nav.unit, decl_gop.value_ptr.*)) {
-                    .null,
-                    .decl_alias,
-                    .decl_empty_enum,
-                    .decl_enum,
-                    .decl_namespace_struct,
-                    .decl_struct,
-                    .decl_packed_struct,
-                    .decl_union,
-                    .decl_var,
-                    .decl_const,
-                    .decl_const_runtime_bits,
-                    .decl_const_comptime_state,
-                    .decl_const_runtime_bits_comptime_state,
-                    .decl_nullary_func,
-                    .decl_func,
-                    .decl_nullary_func_generic,
-                    .decl_func_generic,
-                    .decl_extern_nullary_func,
-                    .decl_extern_func,
-                    => false,
-                    .decl_specification_var,
-                    .decl_specification_const,
-                    .decl_specification_func,
-                    => true,
-
-                    // This comes from a decl which was previously generated as an incomplete value
-                    // (I think that must mean either a function or an extern which previously had
-                    // incomplete types).
-                    .undefined_comptime_value => false,
-
-                    else => |t| std.debug.panic("bad decl abbrev code: {t}", .{t}),
-                };
+            const inst = analysis.zir_index;
             if (parent_type.getCaptures(zcu).len == 0) {
-                if (was_specification) try dwarf.freeCommonEntry(wip_nav.unit, decl_gop.value_ptr.*);
-                decl_gop.value_ptr.* = orig_entry;
-                break :parent_info .{ parent_type, false };
+                // An incremental edit may remove the last capture. Only
+                // specifications belong to us. Direct entries belong to navs.
+                if (dwarf.captured_decls.getPtr(inst)) |slots| {
+                    for (slots) |*slot| {
+                        const entry = slot.unwrap() orelse continue;
+                        try dwarf.freeCommonEntry(wip_nav.unit, entry);
+                        slot.* = .none;
+                    }
+                    _ = dwarf.captured_decls.swapRemove(inst);
+                }
+                try dwarf.decls.put(dwarf.gpa, inst, orig_entry);
             } else {
-                if (was_specification)
-                    dwarf.debug_info.section.getUnit(wip_nav.unit).getEntry(decl_gop.value_ptr.*).clear()
-                else
-                    decl_gop.value_ptr.* = try dwarf.addCommonEntry(wip_nav.unit);
-                wip_nav.entry = decl_gop.value_ptr.*;
-                break :parent_info .{ parent_type, true };
+                const pair = AbbrevCode.bindings.by_decl.get(abbrev_code).?;
+                const gop = try dwarf.captured_decls.getOrPut(dwarf.gpa, inst);
+                if (!gop.found_existing) gop.value_ptr.* = @splat(.none);
+                const slot = &gop.value_ptr[pair.slot];
+                if (slot.unwrap()) |entry| {
+                    dwarf.debug_info.section.getUnit(wip_nav.unit).getEntry(entry).clear();
+                    wip_nav.entry = entry;
+                } else {
+                    wip_nav.entry = try dwarf.addCommonEntry(wip_nav.unit);
+                    slot.* = wip_nav.entry.toOptional();
+                }
+                _ = dwarf.decls.swapRemove(inst);
+                binding = pair;
             }
-        } else .{ null, false };
+            break :parent_info parent_type;
+        } else null;
 
-        try wip_nav.abbrevCode(if (is_specification) abbrev_code.decl_specification else abbrev_code.decl);
-        try wip_nav.refType((if (is_specification) null else parent_type) orelse
+        try wip_nav.abbrevCode(if (binding) |pair| AbbrevCode.bindings.specs[pair.slot] else abbrev_code);
+        try wip_nav.refType((if (binding != null) null else parent_type) orelse
             .fromInterned(zcu.fileRootType(file)));
         assert(diw.end == DebugInfo.declEntryLineOff(dwarf));
         try diw.writeInt(u32, decl.src_line + 1, dwarf.endian);
@@ -2298,12 +2279,12 @@ pub const WipNav = struct {
         try diw.writeByte(if (decl.is_pub) DW.ACCESS.public else DW.ACCESS.private);
         try wip_nav.strp(nav.name.toSlice(ip));
 
-        if (!is_specification) return;
+        const instance = (binding orelse return).instance;
         const specification_entry = wip_nav.entry;
         try dwarf.debug_info.section.replaceEntry(wip_nav.unit, specification_entry, dwarf, wip_nav.debug_info.written());
         wip_nav.debug_info.clearRetainingCapacity();
         wip_nav.entry = orig_entry;
-        try wip_nav.abbrevCode(abbrev_code.decl_instance);
+        try wip_nav.abbrevCode(instance);
         try wip_nav.refType(parent_type.?);
         try wip_nav.infoSectionOffset(.debug_info, wip_nav.unit, specification_entry, 0);
     }
@@ -2338,6 +2319,7 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
         .values = .empty,
         .navs = .empty,
         .decls = .empty,
+        .captured_decls = .empty,
 
         .debug_abbrev = .{ .section = Section.init },
         .debug_aranges = .{ .section = Section.init },
@@ -2512,6 +2494,7 @@ pub fn deinit(dwarf: *Dwarf) void {
     dwarf.values.deinit(gpa);
     dwarf.navs.deinit(gpa);
     dwarf.decls.deinit(gpa);
+    dwarf.captured_decls.deinit(gpa);
     dwarf.debug_abbrev.section.deinit(gpa);
     dwarf.debug_aranges.section.deinit(gpa);
     dwarf.debug_frame.section.deinit(gpa);
@@ -2701,15 +2684,11 @@ fn initWipNavInner(
                 true => {
                     const func_type = ip.indexToKey(@"extern".ty).func_type;
                     const diw = &wip_nav.debug_info.writer;
-                    try wip_nav.declCommon(if (func_type.param_types.len > 0 or func_type.is_var_args) .{
-                        .decl = .decl_extern_func,
-                        .decl_specification = .decl_specification_func,
-                        .decl_instance = .decl_instance_extern_func,
-                    } else .{
-                        .decl = .decl_extern_nullary_func,
-                        .decl_specification = .decl_specification_func,
-                        .decl_instance = .decl_instance_extern_nullary_func,
-                    }, &nav, inst_info.file, &decl);
+                    const code: AbbrevCode = if (func_type.param_types.len > 0 or func_type.is_var_args)
+                        .decl_extern_func
+                    else
+                        .decl_extern_nullary_func;
+                    try wip_nav.declCommon(code, &nav, inst_info.file, &decl);
                     try wip_nav.strp(@"extern".name.toSlice(ip));
                     try wip_nav.refType(.fromInterned(func_type.return_type));
                     try wip_nav.infoAddrSym(sym_index, 0);
@@ -2726,11 +2705,7 @@ fn initWipNavInner(
             },
         },
         .func => |func| if (func.owner_nav != nav_index) {
-            try wip_nav.declCommon(.{
-                .decl = .decl_alias,
-                .decl_specification = .decl_specification_const,
-                .decl_instance = .decl_instance_alias,
-            }, &nav, inst_info.file, &decl);
+            try wip_nav.declCommon(.decl_alias, &nav, inst_info.file, &decl);
             try wip_nav.refNav(func.owner_nav);
         } else {
             const func_type = ip.indexToKey(func.ty).func_type;
@@ -2779,11 +2754,7 @@ fn initWipNavInner(
             }
 
             const diw = &wip_nav.debug_info.writer;
-            try wip_nav.declCommon(.{
-                .decl = .decl_func,
-                .decl_specification = .decl_specification_func,
-                .decl_instance = .decl_instance_func,
-            }, &nav, inst_info.file, &decl);
+            try wip_nav.declCommon(.decl_func, &nav, inst_info.file, &decl);
             try wip_nav.strp(switch (decl.linkage) {
                 .normal => nav.fqn,
                 .@"extern", .@"export" => nav.name,
@@ -2838,15 +2809,8 @@ fn initWipNavInner(
         },
         else => {
             const diw = &wip_nav.debug_info.writer;
-            try wip_nav.declCommon(.{
-                .decl = .decl_var,
-                .decl_specification = switch (decl.kind) {
-                    .unnamed_test, .@"test", .decltest, .@"comptime" => unreachable,
-                    .@"const" => .decl_specification_const,
-                    .@"var" => .decl_specification_var,
-                },
-                .decl_instance = .decl_instance_var,
-            }, &nav, inst_info.file, &decl);
+            assert(decl.kind == .@"var" or decl.kind == .@"const");
+            try wip_nav.declCommon(.decl_var, &nav, inst_info.file, &decl);
             try wip_nav.strp(switch (decl.linkage) {
                 .normal => nav.fqn,
                 .@"extern", .@"export" => nav.name,
@@ -3200,19 +3164,11 @@ fn updateComptimeNavInner(dwarf: *Dwarf, pt: Zcu.PerThread, nav_index: InternPoo
 
     switch (tag) {
         .alias => {
-            try wip_nav.declCommon(.{
-                .decl = .decl_alias,
-                .decl_specification = .decl_specification_const,
-                .decl_instance = .decl_instance_alias,
-            }, &nav, inst_info.file, &decl);
+            try wip_nav.declCommon(.decl_alias, &nav, inst_info.file, &decl);
             try wip_nav.refType(nav_val.toType());
         },
         .@"var" => {
-            try wip_nav.declCommon(.{
-                .decl = .decl_var,
-                .decl_specification = .decl_specification_var,
-                .decl_instance = .decl_instance_var,
-            }, &nav, inst_info.file, &decl);
+            try wip_nav.declCommon(.decl_var, &nav, inst_info.file, &decl);
             try wip_nav.strp(switch (decl.linkage) {
                 .normal => nav.fqn,
                 .@"extern", .@"export" => nav.name,
@@ -3228,23 +3184,15 @@ fn updateComptimeNavInner(dwarf: *Dwarf, pt: Zcu.PerThread, nav_index: InternPoo
             const nav_ty = nav_val.typeOf(zcu);
             const has_runtime_bits = nav_ty.hasRuntimeBits(zcu);
             const has_comptime_state = nav_ty.comptimeOnly(zcu);
-            try wip_nav.declCommon(if (has_runtime_bits and has_comptime_state) .{
-                .decl = .decl_const_runtime_bits_comptime_state,
-                .decl_specification = .decl_specification_const,
-                .decl_instance = .decl_instance_const_runtime_bits_comptime_state,
-            } else if (has_comptime_state) .{
-                .decl = .decl_const_comptime_state,
-                .decl_specification = .decl_specification_const,
-                .decl_instance = .decl_instance_const_comptime_state,
-            } else if (has_runtime_bits) .{
-                .decl = .decl_const_runtime_bits,
-                .decl_specification = .decl_specification_const,
-                .decl_instance = .decl_instance_const_runtime_bits,
-            } else .{
-                .decl = .decl_const,
-                .decl_specification = .decl_specification_const,
-                .decl_instance = .decl_instance_const,
-            }, &nav, inst_info.file, &decl);
+            const code: AbbrevCode = if (has_runtime_bits and has_comptime_state)
+                .decl_const_runtime_bits_comptime_state
+            else if (has_comptime_state)
+                .decl_const_comptime_state
+            else if (has_runtime_bits)
+                .decl_const_runtime_bits
+            else
+                .decl_const;
+            try wip_nav.declCommon(code, &nav, inst_info.file, &decl);
             try wip_nav.strp(switch (decl.linkage) {
                 .normal => nav.fqn,
                 .@"extern", .@"export" => nav.name,
@@ -3262,15 +3210,7 @@ fn updateComptimeNavInner(dwarf: *Dwarf, pt: Zcu.PerThread, nav_index: InternPoo
             const is_nullary = !func_type.is_var_args and for (0..func_type.param_types.len) |param_index| {
                 if (!func_type.paramIsComptime(std.math.cast(u5, param_index) orelse break false)) break false;
             } else true;
-            try wip_nav.declCommon(if (is_nullary) .{
-                .decl = .decl_nullary_func_generic,
-                .decl_specification = .decl_specification_func,
-                .decl_instance = .decl_instance_nullary_func_generic,
-            } else .{
-                .decl = .decl_func_generic,
-                .decl_specification = .decl_specification_func,
-                .decl_instance = .decl_instance_func_generic,
-            }, &nav, inst_info.file, &decl);
+            try wip_nav.declCommon(if (is_nullary) .decl_nullary_func_generic else .decl_func_generic, &nav, inst_info.file, &decl);
             try wip_nav.refType(.fromInterned(func_type.return_type));
             if (!is_nullary) {
                 for (0..func_type.param_types.len) |param_index| {
@@ -3284,11 +3224,7 @@ fn updateComptimeNavInner(dwarf: *Dwarf, pt: Zcu.PerThread, nav_index: InternPoo
             }
         },
         .func_alias => |owner_nav| {
-            try wip_nav.declCommon(.{
-                .decl = .decl_alias,
-                .decl_specification = .decl_specification_const,
-                .decl_instance = .decl_instance_alias,
-            }, &nav, inst_info.file, &decl);
+            try wip_nav.declCommon(.decl_alias, &nav, inst_info.file, &decl);
             try wip_nav.refNav(owner_nav);
         },
     }
@@ -3480,11 +3416,7 @@ fn emitIncompleteContainerType(
         const nav = ip.getNav(nav_index);
         const decl_inst = nav.srcInst(ip).resolve(ip).?;
         const decl = zcu.fileByIndex(file).zir.?.getDeclaration(decl_inst);
-        try wip_nav.declCommon(.{
-            .decl = .decl_namespace_struct,
-            .decl_specification = .decl_specification_const,
-            .decl_instance = .decl_instance_namespace_struct,
-        }, &nav, file, &decl);
+        try wip_nav.declCommon(.decl_namespace_struct, &nav, file, &decl);
         try wip_nav.debug_info.writer.writeByte(@intFromBool(true));
     } else {
         const diw = &wip_nav.debug_info.writer;
@@ -3892,15 +3824,7 @@ fn updateConstInner(dwarf: *Dwarf, pt: Zcu.PerThread, debug_const_index: link.Co
                         const nav = ip.getNav(nav_index);
                         const decl_inst = nav.srcInst(ip).resolve(ip).?;
                         const decl = zcu.fileByIndex(file).zir.?.getDeclaration(decl_inst);
-                        try wip_nav.declCommon(if (loaded_struct.field_types.len == 0) .{
-                            .decl = .decl_namespace_struct,
-                            .decl_specification = .decl_specification_const,
-                            .decl_instance = .decl_instance_namespace_struct,
-                        } else .{
-                            .decl = .decl_struct,
-                            .decl_specification = .decl_specification_const,
-                            .decl_instance = .decl_instance_struct,
-                        }, &nav, file, &decl);
+                        try wip_nav.declCommon(if (loaded_struct.field_types.len == 0) .decl_namespace_struct else .decl_struct, &nav, file, &decl);
                     } else {
                         const file_gop = try dwarf.getModInfo(unit).files.getOrPut(dwarf.gpa, file);
                         try wip_nav.abbrevCode(switch (loaded_struct.field_types.len) {
@@ -3971,11 +3895,7 @@ fn updateConstInner(dwarf: *Dwarf, pt: Zcu.PerThread, debug_const_index: link.Co
                         const nav = ip.getNav(nav_index);
                         const decl_inst = nav.srcInst(ip).resolve(ip).?;
                         const decl = zcu.fileByIndex(file).zir.?.getDeclaration(decl_inst);
-                        try wip_nav.declCommon(.{
-                            .decl = .decl_packed_struct,
-                            .decl_specification = .decl_specification_const,
-                            .decl_instance = .decl_instance_packed_struct,
-                        }, &nav, file, &decl);
+                        try wip_nav.declCommon(.decl_packed_struct, &nav, file, &decl);
                         break :t true;
                     } else t: {
                         const file_gop = try dwarf.getModInfo(unit).files.getOrPut(dwarf.gpa, file);
@@ -4008,11 +3928,7 @@ fn updateConstInner(dwarf: *Dwarf, pt: Zcu.PerThread, debug_const_index: link.Co
                         const nav = ip.getNav(nav_index);
                         const decl_inst = nav.srcInst(ip).resolve(ip).?;
                         const decl = zcu.fileByIndex(file).zir.?.getDeclaration(decl_inst);
-                        try wip_nav.declCommon(.{
-                            .decl = .decl_union,
-                            .decl_specification = .decl_specification_const,
-                            .decl_instance = .decl_instance_union,
-                        }, &nav, file, &decl);
+                        try wip_nav.declCommon(.decl_union, &nav, file, &decl);
                         break :t true;
                     } else t: {
                         const file_gop = try dwarf.getModInfo(unit).files.getOrPut(dwarf.gpa, file);
@@ -4070,11 +3986,7 @@ fn updateConstInner(dwarf: *Dwarf, pt: Zcu.PerThread, debug_const_index: link.Co
                         const nav = ip.getNav(nav_index);
                         const decl_inst = nav.srcInst(ip).resolve(ip).?;
                         const decl = zcu.fileByIndex(file).zir.?.getDeclaration(decl_inst);
-                        try wip_nav.declCommon(.{
-                            .decl = .decl_packed_union,
-                            .decl_specification = .decl_specification_const,
-                            .decl_instance = .decl_instance_packed_union,
-                        }, &nav, file, &decl);
+                        try wip_nav.declCommon(.decl_packed_union, &nav, file, &decl);
                         break :t true;
                     } else t: {
                         const file_gop = try dwarf.getModInfo(unit).files.getOrPut(dwarf.gpa, file);
@@ -4103,15 +4015,7 @@ fn updateConstInner(dwarf: *Dwarf, pt: Zcu.PerThread, debug_const_index: link.Co
                     const nav = ip.getNav(nav_index);
                     const decl_inst = nav.srcInst(ip).resolve(ip).?;
                     const decl = zcu.fileByIndex(file).zir.?.getDeclaration(decl_inst);
-                    try wip_nav.declCommon(if (loaded_enum.field_names.len > 0) .{
-                        .decl = .decl_enum,
-                        .decl_specification = .decl_specification_const,
-                        .decl_instance = .decl_instance_enum,
-                    } else .{
-                        .decl = .decl_empty_enum,
-                        .decl_specification = .decl_specification_const,
-                        .decl_instance = .decl_instance_empty_enum,
-                    }, &nav, file, &decl);
+                    try wip_nav.declCommon(if (loaded_enum.field_names.len > 0) .decl_enum else .decl_empty_enum, &nav, file, &decl);
                 } else {
                     const file_gop = try dwarf.getModInfo(unit).files.getOrPut(dwarf.gpa, file);
                     try wip_nav.abbrevCode(if (loaded_enum.field_names.len > 0) .enum_type else .empty_enum_type);
@@ -4145,11 +4049,7 @@ fn updateConstInner(dwarf: *Dwarf, pt: Zcu.PerThread, debug_const_index: link.Co
                 const nav = ip.getNav(nav_index);
                 const decl_inst = nav.srcInst(ip).resolve(ip).?;
                 const decl = zcu.fileByIndex(file).zir.?.getDeclaration(decl_inst);
-                try wip_nav.declCommon(.{
-                    .decl = .decl_namespace_struct,
-                    .decl_specification = .decl_specification_const,
-                    .decl_instance = .decl_instance_namespace_struct,
-                }, &nav, file, &decl);
+                try wip_nav.declCommon(.decl_namespace_struct, &nav, file, &decl);
             } else {
                 const file_gop = try dwarf.getModInfo(unit).files.getOrPut(dwarf.gpa, file);
                 try wip_nav.abbrevCode(.empty_struct_type);
@@ -4672,8 +4572,15 @@ pub fn updateLineNumber(dwarf: *Dwarf, zcu: *Zcu, zir_index: InternPool.TrackedI
     std.mem.writeInt(u32, &line_buf, line + 1, dwarf.endian);
 
     const unit = dwarf.debug_info.section.getUnit(dwarf.getUnitIfExists(file.mod.?) orelse return);
-    const entry = unit.getEntry(dwarf.decls.get(zir_index) orelse return);
-    try dwarf.getFile().?.writePositionalAll(io, &line_buf, dwarf.debug_info.section.off(dwarf) + unit.off + unit.header_len + entry.off + DebugInfo.declEntryLineOff(dwarf));
+    const base = dwarf.debug_info.section.off(dwarf) + unit.off + unit.header_len + DebugInfo.declEntryLineOff(dwarf);
+    if (dwarf.decls.get(zir_index)) |entry| {
+        try dwarf.getFile().?.writePositionalAll(io, &line_buf, base + unit.getEntry(entry).off);
+    } else if (dwarf.captured_decls.getPtr(zir_index)) |slots| {
+        for (slots) |slot| {
+            const entry = slot.unwrap() orelse continue;
+            try dwarf.getFile().?.writePositionalAll(io, &line_buf, base + unit.getEntry(entry).off);
+        }
+    }
 }
 
 pub fn freeNav(dwarf: *Dwarf, nav_index: InternPool.Nav.Index) void {
@@ -5150,6 +5057,10 @@ const AbbrevCode = enum {
     decl_func_generic,
     decl_extern_nullary_func,
     decl_extern_func,
+    decl_specification_alias,
+    decl_specification_enum,
+    decl_specification_struct,
+    decl_specification_union,
     decl_specification_var,
     decl_specification_const,
     decl_specification_func,
@@ -5279,10 +5190,54 @@ const AbbrevCode = enum {
     const decl_specification_abbrev_common_attrs = decl_abbrev_common_attrs ++ &[_]Attr{
         .{ .declaration, .flag_present },
     };
+    // Captured declarations are definitions of a shared non-defining
+    // declaration (DWARF 5 section 2.13). Inlined calls keep abstract_origin.
     const decl_instance_abbrev_common_attrs = &[_]Attr{
         .{ .ZIG_parent, .ref_addr },
-        .{ .abstract_origin, .ref_addr },
+        .{ .specification, .ref_addr },
     };
+
+    const Binding = struct { instance: AbbrevCode, slot: usize };
+
+    /// Derive the declaration, instance and specification relationships from
+    /// the abbreviations. Only declarations with the same DWARF tag can
+    /// inherit each other's coordinates. A Zig const may describe an alias,
+    /// a type or a variable depending on the captures in this instantiation.
+    const bindings = blk: {
+        @setEvalBranchQuota(30_000);
+        const names = @typeInfo(AbbrevCode).@"enum".field_names;
+        const plain = "decl_";
+        const instance = "decl_instance_";
+        const spec = "decl_specification_";
+        var specs: [names.len]AbbrevCode = undefined;
+        var count: usize = 0;
+        for (names) |name| {
+            if (!std.mem.startsWith(u8, name, spec)) continue;
+            const code = @field(AbbrevCode, name);
+            for (specs[0..count]) |previous| {
+                if (abbrevs.get(previous).tag == abbrevs.get(code).tag) @compileError("duplicate declaration specification for " ++ name);
+            }
+            specs[count] = code;
+            count += 1;
+        }
+        var by_decl: std.EnumArray(AbbrevCode, ?Binding) = .initFill(null);
+        for (names) |name| {
+            if (!std.mem.startsWith(u8, name, plain) or
+                std.mem.startsWith(u8, name, instance) or
+                std.mem.startsWith(u8, name, spec)) continue;
+            const code = @field(AbbrevCode, name);
+            const concrete = @field(AbbrevCode, instance ++ name[plain.len..]);
+            const tag = abbrevs.get(code).tag;
+            if (abbrevs.get(concrete).tag != tag) @compileError("wrong instance tag for " ++ name);
+            for (specs[0..count], 0..) |candidate, slot| {
+                if (abbrevs.get(candidate).tag != tag) continue;
+                by_decl.set(code, .{ .instance = concrete, .slot = slot });
+                break;
+            } else @compileError("missing declaration specification for " ++ name);
+        }
+        break :blk .{ .specs = specs[0..count].*, .by_decl = by_decl };
+    };
+
     const abbrevs = std.EnumArray(AbbrevCode, struct {
         tag: DeclValEnum(DW.TAG),
         children: bool = false,
@@ -5460,6 +5415,22 @@ const AbbrevCode = enum {
                 .{ .external, .flag_present },
                 .{ .noreturn, .flag },
             },
+        },
+        .decl_specification_alias = .{
+            .tag = .imported_declaration,
+            .attrs = decl_specification_abbrev_common_attrs,
+        },
+        .decl_specification_enum = .{
+            .tag = .enumeration_type,
+            .attrs = decl_specification_abbrev_common_attrs,
+        },
+        .decl_specification_struct = .{
+            .tag = .structure_type,
+            .attrs = decl_specification_abbrev_common_attrs,
+        },
+        .decl_specification_union = .{
+            .tag = .union_type,
+            .attrs = decl_specification_abbrev_common_attrs,
         },
         .decl_specification_var = .{
             .tag = .variable,
