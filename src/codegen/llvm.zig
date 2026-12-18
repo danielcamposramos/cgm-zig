@@ -448,7 +448,7 @@ pub const Object = struct {
             // and no source bytes are emitted, so the trace adds no work to the
             // hashed path and cannot itself change the identity.
             log.debug("cgm-dwoid unit='{s}' kind=file idx={d} digest=0x{x:0>16} zir_strings={d} zir_extra={d} zir_insts={d} path={s}", .{
-                comp.root_name,      @backingInt(file_index.*), file_digest,
+                comp.root_name,       @backingInt(file_index.*), file_digest,
                 zir.string_bytes.len, zir.extra.len,             zir.instructions.len,
                 file.sub_file_path,
             });
@@ -1545,15 +1545,14 @@ pub const Object = struct {
             .none => null,
         };
 
-        if (root_path) |root| {
-            log.debug("cgm-dwoid unit='{s}' kind=abspath idx={d} path={s}{s}{s}", .{
-                o.zcu.comp.root_name, @backingInt(file_index), root, std.fs.path.sep_str, path.sub_path,
-            });
-        } else {
-            log.debug("cgm-dwoid unit='{s}' kind=abspath idx={d} path={s}", .{
-                o.zcu.comp.root_name, @backingInt(file_index), path.sub_path,
-            });
-        }
+        // A null rooted directory records cwd. Only a rootless Path
+        // already carries its full path on hosts with absolute paths.
+        // Use the same directory as debugFile below, even for a file
+        // supplied as -Mroot=root.zig from the compilation directory.
+        const trace_root = if (path.root == .none) "" else root_path orelse dirs.cwd;
+        log.debug("cgm-dwoid unit='{s}' kind=abspath idx={d} path={f}", .{
+            o.zcu.comp.root_name, @backingInt(file_index), std.fs.path.fmtJoin(&.{ trace_root, path.sub_path }),
+        });
         const file = if (root_path) |root|
             try o.builder.debugFile(
                 try o.builder.metadataString(path.sub_path),

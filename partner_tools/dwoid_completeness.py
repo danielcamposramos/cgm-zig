@@ -266,6 +266,10 @@ def join_map_paths(fold, abspath, unit):
         if ap is None:
             orphans.append((row['idx'], row['sub_path']))
             continue
+        if not os.path.isabs(ap):
+            raise Refusal(
+                f'unit {unit!r}, idx={row["idx"]} claims a relative path {ap!r} '
+                f'as kind=abspath. Cannot establish compiler path identity.')
         p = os.path.normpath(ap)
         paths.add(p)
         multiplicity.setdefault(p, []).append(row['idx'])
