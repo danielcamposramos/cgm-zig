@@ -40,38 +40,17 @@ async_limit: Io.Limit,
 concurrent_limit: Io.Limit = .unlimited,
 /// Error from calling `std.Thread.getCpuCount` in `init`.
 cpu_count_error: ?std.Thread.CpuCountError,
-/// Number of threads that are unavailable to take tasks. To calculate
-/// available count, subtract this from either `async_limit` or
-/// `concurrent_limit`.
-///
-/// Note what that "either" concedes: ONE counter is tested against TWO limits, by four
-/// admission gates -- `async` and `groupAsync` test it against `async_limit`, `concurrent`
-/// and `groupConcurrent` against `concurrent_limit`. There is no reservation of any kind
-/// between them, so ordinary `io.async` work consumes the budget `io.concurrent` tests
-/// against. See `concurrent_reserve`.
+/// Admitted work, including tasks waiting in the queue. Both limits use
+/// this count. All three admission fields are protected by mutex during use.
 busy_count: usize = 0,
-/// Admission budget withheld from `io.async` so that `io.concurrent` can still be
-/// granted.
-///
-/// THE PROBLEM. `busy_count` is one counter serving two limits with no reservation
-/// between them, so a caller that keeps `async_limit` tasks in flight makes every
-/// subsequent `io.concurrent` return `error.ConcurrencyUnavailable` -- not because the
-/// concurrency was unavailable, but because async work spent the budget first. When a
-/// program uses `io.concurrent` for a long-lived pipeline stage and `io.async` for
-/// bulk work, the pipeline stage is the thing that loses, and it loses silently: the
-/// caller's fallback runs the work inline and the program merely gets slower.
-///
-/// THE FIX, and its honest limit. The two `io.async` admission tests additionally count
-/// this reserve, so `async` stops admitting `concurrent_reserve` slots early and leaves
-/// them for `concurrent`. It is a COARSE instrument: it does not distinguish which of
-/// `busy_count`'s occupants are concurrent tasks (which legitimately consume the reserve)
-/// from async ones. The precise form tracks two counters, which means tagging every
-/// queue node with its kind -- a restructuring of a hot scheduler that upstream has
-/// already reworked once and proposed reworking again. The coarse form is the correct
-/// trade at this fork's rebase posture, and it is refused rather than disproven.
-///
-/// Defaults to `0`, which is exactly today's behaviour: with no reserve the predicates
-/// below are byte-for-byte the arithmetic they always were.
+/// Subset of busy_count admitted by concurrent or groupConcurrent. The
+/// dispatch function returns the admission class, keeping Runnable at two
+/// pointers even when the job destroys itself before returning.
+concurrent_busy: usize = 0,
+/// Slots in the async budget reserved for concurrent work. Only the
+/// unclaimed portion is withheld. For a two-slot pool with a reserve of
+/// one, a running concurrent job still leaves room for one async job.
+/// The default of zero preserves the ordinary async admission rule.
 concurrent_reserve: usize = 0,
 worker_threads: std.atomic.Value(?*Thread),
 pid: Pid = .unknown,
@@ -481,8 +460,64 @@ const default_fn_align = switch (builtin.mode) {
 
 const Runnable = struct {
     node: std.SinglyLinkedList.Node,
-    startFn: *const fn (*Runnable, *Thread, *Threaded) void,
+    startFn: *const fn (*Runnable, *Thread, *Threaded) Admission,
+
+    const Admission = enum { bulk, concurrent };
 };
+
+/// The caller holds the pool mutex. Subtraction saturates even when a
+/// requested reserve exceeds the budget or the limit has just shrunk.
+fn asyncAvailable(t: *const Threaded) bool {
+    const unclaimed = t.concurrent_reserve -| t.concurrent_busy;
+    return t.busy_count < @backingInt(t.async_limit) -| unclaimed;
+}
+
+/// Publish only after admission and any required thread creation succeed.
+/// The job owns start and the submitting operation owns the admission class.
+fn enqueue(t: *Threaded, job: anytype, comptime admission: Runnable.Admission) void {
+    const Job = @TypeOf(job.*);
+    const Dispatch = struct {
+        fn run(r: *Runnable, thread: *Thread, pool: *Threaded) Runnable.Admission {
+            Job.start(r, thread, pool);
+            // A future or group task may already have been freed here.
+            return admission;
+        }
+    };
+    job.runnable.startFn = &Dispatch.run;
+    if (admission == .concurrent) t.concurrent_busy += 1;
+    t.run_queue.prepend(&job.runnable.node);
+}
+
+test "threaded reserve charges a slot once" {
+    const Original = struct {
+        node: std.SinglyLinkedList.Node,
+        startFn: *const fn (*Runnable, *Thread, *Threaded) void,
+    };
+    try std.testing.expectEqual(@sizeOf(Original), @sizeOf(Runnable));
+    try std.testing.expectEqual(@alignOf(Original), @alignOf(Runnable));
+
+    var pool: Threaded = .init_single_threaded;
+    for (0..9) |limit| {
+        pool.async_limit = .limited(limit);
+        for (0..11) |reserve| {
+            pool.concurrent_reserve = reserve;
+            for (0..9) |busy| {
+                pool.busy_count = busy;
+                for (0..busy + 1) |claimed| {
+                    pool.concurrent_busy = claimed;
+                    const bulk = busy - claimed;
+                    const occupied = bulk + @max(reserve, claimed);
+                    try std.testing.expectEqual(occupied < limit, pool.asyncAvailable());
+                }
+            }
+        }
+    }
+    pool.async_limit = .unlimited;
+    pool.concurrent_reserve = std.math.maxInt(usize);
+    pool.busy_count = 1;
+    pool.concurrent_busy = 0;
+    try std.testing.expect(!pool.asyncAvailable());
+}
 
 const Group = struct {
     ptr: *Io.Group,
@@ -520,7 +555,7 @@ const Group = struct {
         context_alignment: Alignment,
         alloc_len: usize,
 
-        /// `Task.runnable.node` is `undefined` in the created `Task`.
+        /// enqueue initializes the runnable after admission.
         fn create(
             gpa: Allocator,
             group: Group,
@@ -536,10 +571,7 @@ const Group = struct {
             errdefer comptime unreachable;
 
             task.* = .{
-                .runnable = .{
-                    .node = undefined,
-                    .startFn = &start,
-                },
+                .runnable = undefined,
                 .group = group.ptr,
                 .func = func,
                 .context_alignment = context_alignment,
@@ -691,7 +723,7 @@ const Future = struct {
         thread: Thread.PackedPtr,
     };
 
-    /// `Future.runnable.node` is `undefined` in the created `Future`.
+    /// enqueue initializes the runnable after admission.
     fn create(
         gpa: Allocator,
         result_len: usize,
@@ -712,10 +744,7 @@ const Future = struct {
         const actual_result_addr = result_alignment.forward(actual_context_addr + context.len);
         const actual_result_offset = actual_result_addr - @intFromPtr(future);
         future.* = .{
-            .runnable = .{
-                .node = undefined,
-                .startFn = &start,
-            },
+            .runnable = undefined,
             .func = func,
             .status = .init(.{
                 .tag = .pending,
@@ -1793,6 +1822,7 @@ pub fn setAsyncLimit(t: *Threaded, new_limit: Io.Limit) void {
 
 pub fn deinit(t: *Threaded) void {
     t.join();
+    assert(t.busy_count == 0 and t.concurrent_busy == 0);
     if (posix.Sigaction != void and t.have_signal_handler) {
         if (have_sig_io) posix.sigaction(.IO, &t.old_sig_io, null);
         if (have_sig_pipe) posix.sigaction(.PIPE, &t.old_sig_pipe, null);
@@ -1877,9 +1907,11 @@ fn worker(t: *Threaded) void {
             mutexUnlock(&t.mutex);
             thread.cancel_protection = .unblocked;
             const runnable: *Runnable = @fieldParentPtr("node", runnable_node);
-            runnable.startFn(runnable, &thread, t);
+            const admission = runnable.startFn(runnable, &thread, t);
             mutexLockUncancelable(&t.mutex);
             t.busy_count -= 1;
+            if (admission == .concurrent) t.concurrent_busy -= 1;
+            assert(t.concurrent_busy <= t.busy_count);
         }
         if (t.join_requested) break;
         condWait(&t.cond, &t.mutex);
@@ -2172,9 +2204,7 @@ fn async(
 
     const busy_count = t.busy_count;
 
-    // `+ t.concurrent_reserve`: leave that many admission slots for `io.concurrent`.
-    // Zero by default, so this is the stock predicate unless a caller asked otherwise.
-    if (busy_count + t.concurrent_reserve >= @backingInt(t.async_limit)) {
+    if (!t.asyncAvailable()) {
         mutexUnlock(&t.mutex);
         future.destroy(gpa);
         start(context.ptr, result.ptr);
@@ -2197,7 +2227,7 @@ fn async(
         thread.detach();
     }
 
-    t.run_queue.prepend(&future.runnable.node);
+    t.enqueue(future, .bulk);
 
     mutexUnlock(&t.mutex);
     condSignal(&t.cond);
@@ -2244,7 +2274,7 @@ fn concurrent(
         thread.detach();
     }
 
-    t.run_queue.prepend(&future.runnable.node);
+    t.enqueue(future, .concurrent);
 
     condSignal(&t.cond);
     return @ptrCast(future);
@@ -2271,9 +2301,7 @@ fn groupAsync(
 
     const busy_count = t.busy_count;
 
-    // `+ t.concurrent_reserve`: leave that many admission slots for `io.concurrent`.
-    // Zero by default, so this is the stock predicate unless a caller asked otherwise.
-    if (busy_count + t.concurrent_reserve >= @backingInt(t.async_limit)) {
+    if (!t.asyncAvailable()) {
         mutexUnlock(&t.mutex);
         task.destroy(gpa);
         return groupAsyncEager(start, context.ptr);
@@ -2302,7 +2330,7 @@ fn groupAsync(
         .have_awaiter = false,
         .canceled = false,
     }, .monotonic);
-    t.run_queue.prepend(&task.runnable.node);
+    t.enqueue(task, .bulk);
 
     mutexUnlock(&t.mutex);
     condSignal(&t.cond);
@@ -2362,7 +2390,7 @@ fn groupConcurrent(
         .have_awaiter = false,
         .canceled = false,
     }, .monotonic);
-    t.run_queue.prepend(&task.runnable.node);
+    t.enqueue(task, .concurrent);
 
     condSignal(&t.cond);
 }

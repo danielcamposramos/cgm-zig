@@ -33,6 +33,7 @@ top-level, collision-proof by name.
 | `graph_replay.py` | Generate a module graph of configurable depth. Change one shared input, run the program and validate every fixture edge |
 | `graph_compare.py` | Compare selected compilers on that graph. Rotate their run order, verify the work and retain individual observations |
 | `report_controls.py` | Test the report destinations, per-module totals and strict graph replay with a broken dependency |
+| `fixtures/threaded_reserve.zig` | Run `zig test partner_tools/fixtures/threaded_reserve.zig` with the fork. Hold one of two workers and check both arrival orders, future and group dispatch, zero reserve and saturation across 24 cases. |
 | `maker_controls.py` | Compare scheduler decisions to the arguments passed to each child and run the result |
 | `nested_runtime.py` | Exercise nested compiler runtime builds across worker and partition limits with cold and warm caches |
 | `repro.py` | Fire a stored args-file compile under `/usr/bin/time -v`, print the receipt block |
