@@ -63,13 +63,6 @@ fn AesSiv(comptime Aes: anytype) type {
 
             var d: [16]u8 = undefined;
 
-            // Special case: single empty string
-            if (strings.len == 1 and strings[0].len == 0) {
-                CmacImpl.create(&d, &[_]u8{}, &key);
-                iv.* = d;
-                return;
-            }
-
             // Initialize with CMAC of zero block
             const zero_block: [16]u8 = @splat(0);
             CmacImpl.create(&d, &zero_block, &key);
@@ -226,9 +219,10 @@ fn AesSiv(comptime Aes: anytype) type {
 
         /// Encrypts plaintext with multiple associated data components.
         /// This is the most general form of AES-SIV encryption that accepts
-        /// an arbitrary vector of associated data strings as specified in RFC 5297.
+        /// a vector of up to 126 associated data strings as specified in RFC 5297.
         pub fn encryptWithAdVector(c: []u8, tag: *[tag_length]u8, m: []const u8, ad: []const []const u8, key: [key_length]u8) void {
             debug.assert(c.len == m.len);
+            debug.assert(ad.len <= 126); // AES-SIV supports at most 126 associated data components
 
             // Split key into K1 (for S2V) and K2 (for CTR)
             const k1 = key[0 .. Aes.key_bits / 8];
@@ -260,9 +254,10 @@ fn AesSiv(comptime Aes: anytype) type {
 
         /// Decrypts ciphertext with multiple associated data components.
         /// This is the most general form of AES-SIV decryption that accepts
-        /// an arbitrary vector of associated data strings as specified in RFC 5297.
+        /// a vector of up to 126 associated data strings as specified in RFC 5297.
         pub fn decryptWithAdVector(m: []u8, c: []const u8, tag: [tag_length]u8, ad: []const []const u8, key: [key_length]u8) AuthenticationError!void {
             assert(c.len == m.len);
+            assert(ad.len <= 126); // AES-SIV supports at most 126 associated data components
 
             // Split key into K1 (for S2V) and K2 (for CTR)
             const k1 = key[0 .. Aes.key_bits / 8];
@@ -412,6 +407,19 @@ test "Aes128Siv - empty plaintext" {
 
     var decrypted: [plaintext.len]u8 = undefined;
     try Aes128Siv.decrypt(&decrypted, &ciphertext, tag, ad, null, key);
+}
+
+test "Aes128Siv - empty plaintext without associated data" {
+    const key: [Aes128Siv.key_length]u8 = @splat(0x42);
+    var ciphertext: [0]u8 = undefined;
+    var tag: [Aes128Siv.tag_length]u8 = undefined;
+
+    Aes128Siv.encrypt(&ciphertext, &tag, "", null, null, key);
+
+    try testing.expectEqual([_]u8{
+        0x23, 0xef, 0x43, 0xc1, 0x08, 0x55, 0x68, 0x98,
+        0x27, 0x56, 0xaf, 0x5c, 0x9f, 0xda, 0x7e, 0xab,
+    }, tag);
 }
 
 test "Aes128Siv - with nonce" {

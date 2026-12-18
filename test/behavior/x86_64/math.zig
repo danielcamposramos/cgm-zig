@@ -22,6 +22,10 @@ pub const Sse = if (builtin.cpu.has(.x86, .avx))
 else
     @Vector(16, u8);
 
+pub fn fracBits(comptime Float: type) comptime_int {
+    return std.math.floatFractionalBits(Float);
+}
+
 pub fn Scalar(comptime Type: type) type {
     return switch (@typeInfo(Type)) {
         else => Type,
@@ -130,8 +134,8 @@ pub noinline fn checkExpected(expected: anytype, actual: @TypeOf(expected), comp
                 };
             },
         },
-        .@"struct" => |@"struct"| inline for (@"struct".fields) |field| {
-            try checkExpected(@field(expected, field.name), @field(actual, field.name), compare);
+        .@"struct" => |@"struct"| inline for (@"struct".field_names) |field_name| {
+            try checkExpected(@field(expected, field_name), @field(actual, field_name), compare);
         } else return,
     };
     if (switch (@typeInfo(Expected)) {

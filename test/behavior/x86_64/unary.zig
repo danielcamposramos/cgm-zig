@@ -1,9 +1,11 @@
 const AsSignedness = math.AsSignedness;
 const checkExpected = math.checkExpected;
+const ChangeScalar = math.ChangeScalar;
 const Compare = math.Compare;
 const fmax = math.fmax;
 const fmin = math.fmin;
 const Gpr = math.Gpr;
+const fracBits = math.fracBits;
 const inf = math.inf;
 const Log2IntCeil = math.Log2IntCeil;
 const math = @import("math.zig");
@@ -55,7 +57,7 @@ fn unary(comptime op: anytype, comptime opts: struct {
                             f32 => libc_name ++ "f",
                             f64 => libc_name,
                             f80 => "__" ++ libc_name ++ "x",
-                            f128 => libc_name ++ "q",
+                            f128 => libc_name ++ "f128",
                             else => break :libc,
                         },
                         .library_name = switch (@import("builtin").object_format) {
@@ -4486,34 +4488,65 @@ fn unary(comptime op: anytype, comptime opts: struct {
         fn testFloatVectorTypes() !void {
             try testArgs(@Vector(1, f16), undefined);
             try testArgs(@Vector(2, f16), undefined);
+            try testArgs(@Vector(3, f16), undefined);
             try testArgs(@Vector(4, f16), undefined);
+            try testArgs(@Vector(5, f16), undefined);
+            try testArgs(@Vector(7, f16), undefined);
             try testArgs(@Vector(8, f16), undefined);
+            try testArgs(@Vector(9, f16), undefined);
+            try testArgs(@Vector(15, f16), undefined);
             try testArgs(@Vector(16, f16), undefined);
+            try testArgs(@Vector(17, f16), undefined);
+            try testArgs(@Vector(31, f16), undefined);
             try testArgs(@Vector(32, f16), undefined);
+            try testArgs(@Vector(33, f16), undefined);
+            try testArgs(@Vector(63, f16), undefined);
             try testArgs(@Vector(64, f16), undefined);
+            try testArgs(@Vector(65, f16), undefined);
 
             try testArgs(@Vector(1, f32), undefined);
             try testArgs(@Vector(2, f32), undefined);
+            try testArgs(@Vector(3, f32), undefined);
             try testArgs(@Vector(4, f32), undefined);
+            try testArgs(@Vector(5, f32), undefined);
+            try testArgs(@Vector(7, f32), undefined);
             try testArgs(@Vector(8, f32), undefined);
+            try testArgs(@Vector(9, f32), undefined);
+            try testArgs(@Vector(15, f32), undefined);
             try testArgs(@Vector(16, f32), undefined);
+            try testArgs(@Vector(17, f32), undefined);
+            try testArgs(@Vector(31, f32), undefined);
             try testArgs(@Vector(32, f32), undefined);
+            try testArgs(@Vector(33, f32), undefined);
 
             try testArgs(@Vector(1, f64), undefined);
             try testArgs(@Vector(2, f64), undefined);
+            try testArgs(@Vector(3, f64), undefined);
             try testArgs(@Vector(4, f64), undefined);
+            try testArgs(@Vector(5, f64), undefined);
+            try testArgs(@Vector(7, f64), undefined);
             try testArgs(@Vector(8, f64), undefined);
+            try testArgs(@Vector(9, f64), undefined);
+            try testArgs(@Vector(15, f64), undefined);
             try testArgs(@Vector(16, f64), undefined);
+            try testArgs(@Vector(17, f64), undefined);
 
             try testArgs(@Vector(1, f80), undefined);
             try testArgs(@Vector(2, f80), undefined);
+            try testArgs(@Vector(3, f80), undefined);
             try testArgs(@Vector(4, f80), undefined);
+            try testArgs(@Vector(5, f80), undefined);
+            try testArgs(@Vector(7, f80), undefined);
             try testArgs(@Vector(8, f80), undefined);
+            try testArgs(@Vector(9, f80), undefined);
 
             try testArgs(@Vector(1, f128), undefined);
             try testArgs(@Vector(2, f128), undefined);
+            try testArgs(@Vector(3, f128), undefined);
             try testArgs(@Vector(4, f128), undefined);
+            try testArgs(@Vector(7, f128), undefined);
             try testArgs(@Vector(8, f128), undefined);
+            try testArgs(@Vector(9, f128), undefined);
         }
         fn testFloatVectors() !void {
             try testArgs(@Vector(1, f16), .{
@@ -4890,6 +4923,15 @@ test bitNot {
     try test_bit_not.testIntVectors();
 }
 
+inline fn intFromBool(comptime Type: type, rhs: Type) ChangeScalar(Type, u1) {
+    return @intFromBool(rhs);
+}
+test intFromBool {
+    const test_int_from_bool = unary(intFromBool, .{});
+    try test_int_from_bool.testBools();
+    try test_int_from_bool.testBoolVectors();
+}
+
 inline fn clz(comptime Type: type, rhs: Type) Log2IntCeil(Type) {
     return @clz(rhs);
 }
@@ -5247,11 +5289,26 @@ test reduceMulOptimized {
     try test_reduce_mul_optimized.testFloatVectors();
 }
 
+inline fn reduceAddOrder(comptime Type: type, _: Type) @typeInfo(Type).vector.child {
+    const vector = @typeInfo(Type).vector;
+    const full_mant_bits = 1 + fracBits(vector.child);
+    comptime var rhs: Type = @splat(1);
+    rhs[0] = @exp2(full_mant_bits);
+    rhs[@as(usize, vector.len) -| 2] = -rhs[0];
+    rhs[vector.len - 1] = @exp2(-full_mant_bits);
+    return @reduce(.Add, runtime(Type, rhs));
+}
+test reduceAddOrder {
+    const test_reduce_add_order = unary(reduceAddOrder, .{});
+    try test_reduce_add_order.testFloatVectorTypes();
+}
+
 inline fn splat(comptime Type: type, rhs: Type) Type {
     return @splat(rhs[0]);
 }
 test splat {
     const test_splat = unary(splat, .{});
+    try test_splat.testBoolVectors();
     try test_splat.testIntVectors();
     try test_splat.testFloatVectors();
 }

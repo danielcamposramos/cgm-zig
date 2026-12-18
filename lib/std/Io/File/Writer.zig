@@ -162,9 +162,10 @@ fn sendFilePositional(w: *Writer, file_reader: *Io.File.Reader, limit: Io.Limit)
             w.err = error.Canceled;
             return error.WriteFailed;
         },
-        error.EndOfStream => return error.EndOfStream,
-        error.Unimplemented => return error.Unimplemented,
-        error.ReadFailed => return error.ReadFailed,
+        error.EndOfStream,
+        error.Unimplemented,
+        error.ReadFailed,
+        => |e| return e,
         else => |e| {
             w.write_file_err = e;
             return error.WriteFailed;
@@ -182,9 +183,10 @@ fn sendFileStreaming(w: *Writer, file_reader: *Io.File.Reader, limit: Io.Limit) 
             w.err = error.Canceled;
             return error.WriteFailed;
         },
-        error.EndOfStream => return error.EndOfStream,
-        error.Unimplemented => return error.Unimplemented,
-        error.ReadFailed => return error.ReadFailed,
+        error.EndOfStream,
+        error.Unimplemented,
+        error.ReadFailed,
+        => |e| return e,
         else => |e| {
             w.write_file_err = e;
             return error.WriteFailed;
@@ -256,4 +258,11 @@ pub fn flush(w: *Writer) Error!void {
     w.interface.flush() catch |err| switch (err) {
         error.WriteFailed => return w.err.?,
     };
+}
+
+test "failing io fails to flush in positional mode" {
+    var buffer: [128]u8 = undefined;
+    var file_writer: File.Writer = .init(.stdout(), .failing, &buffer);
+    try file_writer.interface.writeAll("hello");
+    try std.testing.expectError(error.WriteFailed, file_writer.interface.flush());
 }
