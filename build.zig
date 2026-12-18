@@ -265,15 +265,15 @@ pub fn build(b: *std.Build) !void {
 
     const opt_version_string = b.option([]const u8, "version-string", "Override Zig version string. Default is to find out with git.");
     const version_slice = if (opt_version_string) |version| version else v: {
-        if (!std.process.can_spawn) {
-            std.log.info("version info can be provided explicitly via \"-Dversion-string\"", .{});
-            std.process.fatal("version info cannot be retrieved from git", .{});
-        }
+        const version_string = b.fmt("{d}.{d}.{d}", .{ zig_version.major, zig_version.minor, zig_version.patch });
+        const source_version = b.fmt("{s}+cgm.source", .{version_string});
+        if (!std.process.can_spawn) break :v source_version;
 
         // Ensure git version changes get picked up.
         git: {
             const io = b.graph.io;
             const git_file = b.root.openFile(io, ".git", .{ .allow_directory = false }) catch |err| switch (err) {
+                error.FileNotFound => break :v source_version,
                 error.IsDir => {
                     b.dependOnFileMetadata(b.path(".git/logs/HEAD"));
                     break :git;
@@ -296,58 +296,15 @@ pub fn build(b: *std.Build) !void {
             }
         }
 
-        const version_string = b.fmt("{d}.{d}.{d}", .{ zig_version.major, zig_version.minor, zig_version.patch });
-
+        // Dated citation tags are independent of the language version.
+        // Identify this fork by the revision that supplied the source.
         var code: u8 = undefined;
-        const git_describe_untrimmed = b.runAllowFail(&[_][]const u8{
-            "git",
-            "-C", b.fmt("{f}", .{b.root}), // affects the --git-dir argument
-            "--git-dir", ".git", // affected by the -C argument
-            "describe", "--match",    "*.*.*", //
-            "--tags",   "--abbrev=9",
-        }, &code, .ignore) catch {
-            break :v version_string;
-        };
-        const git_describe = mem.trim(u8, git_describe_untrimmed, " \n\r");
-
-        switch (mem.countScalar(u8, git_describe, '-')) {
-            0 => {
-                // Tagged release version (e.g. 0.10.0).
-                if (!mem.eql(u8, git_describe, version_string)) {
-                    std.process.fatal("zig version {q} does not match Git tag {q}", .{
-                        version_string, git_describe,
-                    });
-                }
-                break :v version_string;
-            },
-            2 => {
-                // Untagged development build (e.g. 0.10.0-dev.2025+ecf0050a9).
-                var it = mem.splitScalar(u8, git_describe, '-');
-                const tagged_ancestor = it.first();
-                const commit_height = it.next().?;
-                const commit_id = it.next().?;
-
-                const ancestor_ver = try std.SemanticVersion.parse(tagged_ancestor);
-                if (zig_version.order(ancestor_ver) != .gt) {
-                    std.process.fatal("zig version {f} must be greater than tagged ancestor {qf}", .{
-                        zig_version, ancestor_ver,
-                    });
-                }
-
-                // Check that the commit hash is prefixed with a 'g' (a Git convention).
-                if (commit_id.len < 1 or commit_id[0] != 'g') {
-                    std.log.warn("unexpected \"git describe\" output: {s}", .{git_describe});
-                    break :v version_string;
-                }
-
-                // The version is reformatted in accordance with the https://semver.org specification.
-                break :v b.fmt("{s}-dev.{s}+{s}", .{ version_string, commit_height, commit_id[1..] });
-            },
-            else => {
-                std.log.warn("unexpected \"git describe\" output: {s}", .{git_describe});
-                break :v version_string;
-            },
-        }
+        const output = b.runAllowFail(&.{
+            "git", "-C", b.fmt("{f}", .{b.root}), "--git-dir", ".git",
+            "rev-parse", "--short=10", "HEAD",
+        }, &code, .ignore) catch break :v source_version;
+        const revision = mem.trim(u8, output, " \n\r");
+        break :v b.fmt("{s}+cgm.{s}", .{ version_string, revision });
     };
     const version = try arena.dupeSentinel(u8, version_slice, 0);
     exe_options.addOption([:0]const u8, "version", version);

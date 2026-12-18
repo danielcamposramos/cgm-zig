@@ -88,8 +88,9 @@ pub fn resolve(b: *std.Build) ?Tree {
     });
 
     const run = b.addRunArtifact(tool);
+    run.addArg("--root");
+    run.addDirectoryArg(b.path("."));
     run.addArgs(&.{
-        "--root", b.build_root.path orelse ".",
         "--out",  out_dir,
         "--mode", mode,
         // The token-stream identity check runs as part of every render, so a
