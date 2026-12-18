@@ -19,6 +19,7 @@ top-level, collision-proof by name.
 | Tool | One line |
 |---|---|
 | `fork_status.py` | Toolchain, patchset-vs-base, tree state — the eyes |
+| `package_release.py` | Package a qualified native installation, normalize metadata and verify every compressed member before publishing the local file |
 | `verify_install.py` | Derive the shipped library from the commit and installation rules. Check every file against the release manifest and executable digest |
 | `index_boundary.py` | Run ten intern index and sixteen compile-time ID probes against stock and patched 0.17.1 |
 | `source_locations.py` | Exercise source diagnostics, a flipped map kind, payload corruption and surplus bytes with the compiler |
