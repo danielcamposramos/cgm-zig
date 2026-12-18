@@ -42,21 +42,9 @@ debug_line_str_section_index: ?u8 = null,
 debug_loclists_section_index: ?u8 = null,
 debug_rnglists_section_index: ?u8 = null,
 
-relocs: std.ArrayList(Reloc) = .empty,
-
 /// Output synthetic sections
 symtab: std.ArrayList(macho.nlist_64) = .empty,
 strtab: std.ArrayList(u8) = .empty,
-
-pub const Reloc = struct {
-    type: enum {
-        direct_load,
-        got_load,
-    },
-    target: u32,
-    offset: u64,
-    addend: u32,
-};
 
 /// You must call this function *after* `ZigObject.initMetadata()`
 /// has been called to get a viable debug symbols output.
@@ -196,22 +184,10 @@ fn findFreeSpace(self: *DebugSymbols, object_size: u64, min_alignment: u64) !u64
 }
 
 pub fn flush(self: *DebugSymbols, macho_file: *MachO) !void {
-    const io = self.io;
+    // The DWARF writer owns the references. Resolve them once the image
+    // addresses and the positions of all sections in the dSYM are final.
     const zo = macho_file.getZigObject().?;
-    for (self.relocs.items) |*reloc| {
-        const sym = zo.symbols.items[reloc.target];
-        const sym_name = sym.getName(macho_file);
-        const addr = switch (reloc.type) {
-            .direct_load => sym.getAddress(.{}, macho_file),
-            .got_load => sym.getGotAddress(macho_file),
-        };
-        const sect = &self.sections.items[self.debug_info_section_index.?];
-        const file_offset = sect.offset + reloc.offset;
-        log.debug("resolving relocation: {d}@{x} ('{s}') at offset {x}", .{
-            reloc.target, addr, sym_name, file_offset,
-        });
-        try self.file.?.writePositionalAll(io, mem.asBytes(&addr), file_offset);
-    }
+    try zo.dwarf.?.resolveDsymRelocs();
 
     self.finalizeDwarfSegment(macho_file);
     try self.writeLinkeditSegmentData(macho_file);
@@ -227,22 +203,8 @@ pub fn deinit(self: *DebugSymbols) void {
     if (self.file) |file| file.close(io);
     self.segments.deinit(gpa);
     self.sections.deinit(gpa);
-    self.relocs.deinit(gpa);
     self.symtab.deinit(gpa);
     self.strtab.deinit(gpa);
-}
-
-pub fn swapRemoveRelocs(self: *DebugSymbols, target: u32) void {
-    // TODO re-implement using a hashmap with free lists
-    var last_index: usize = 0;
-    while (last_index < self.relocs.items.len) {
-        const reloc = self.relocs.items[last_index];
-        if (reloc.target == target) {
-            _ = self.relocs.swapRemove(last_index);
-        } else {
-            last_index += 1;
-        }
-    }
 }
 
 fn finalizeDwarfSegment(self: *DebugSymbols, macho_file: *MachO) void {

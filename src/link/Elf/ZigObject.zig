@@ -312,39 +312,9 @@ pub fn flush(self: *ZigObject, elf_file: *Elf, tid: Zcu.PerThread.Id) !void {
         const gpa = elf_file.base.comp.gpa;
         const cpu_arch = elf_file.getTarget().cpu.arch;
 
-        // TODO invert this logic so that we manage the output section with the atom, not the
-        // other way around
-        for ([_]u32{
-            self.debug_info_index.?,
-            self.debug_abbrev_index.?,
-            self.debug_str_index.?,
-            self.debug_aranges_index.?,
-            self.debug_line_index.?,
-            self.debug_line_str_index.?,
-            self.debug_loclists_index.?,
-            self.debug_rnglists_index.?,
-            self.eh_frame_index.?,
-        }, [_]*Dwarf.Section{
-            &dwarf.debug_info.section,
-            &dwarf.debug_abbrev.section,
-            &dwarf.debug_str.section,
-            &dwarf.debug_aranges.section,
-            &dwarf.debug_line.section,
-            &dwarf.debug_line_str.section,
-            &dwarf.debug_loclists.section,
-            &dwarf.debug_rnglists.section,
-            &dwarf.debug_frame.section,
-        }, [_]Dwarf.Section.Index{
-            .debug_info,
-            .debug_abbrev,
-            .debug_str,
-            .debug_aranges,
-            .debug_line,
-            .debug_line_str,
-            .debug_loclists,
-            .debug_rnglists,
-            .debug_frame,
-        }) |sym_index, sect, sect_index| {
+        for (std.enums.values(Dwarf.Section.Index)) |sect_index| {
+            const sect = dwarf.getSection(sect_index);
+            const sym_index = sect.index;
             const sym = self.symbol(sym_index);
             const atom_ptr = self.atom(sym.ref.index).?;
             if (!atom_ptr.alive) continue;
@@ -356,10 +326,7 @@ pub fn flush(self: *ZigObject, elf_file: *Elf, tid: Zcu.PerThread.Id) !void {
                 for (unit.cross_unit_relocs.items) |reloc| {
                     const target_unit = sect.getUnit(reloc.target_unit);
                     const r_offset = unit.off + reloc.source_off;
-                    const r_addend: i64 = @intCast(target_unit.off + reloc.target_off + (if (reloc.target_entry.unwrap()) |target_entry|
-                        target_unit.header_len + target_unit.getEntry(target_entry).assertNonEmpty(target_unit, sect, dwarf).off
-                    else
-                        0));
+                    const r_addend: i64 = @intCast(target_unit.relocTarget(sect, dwarf, reloc));
                     const r_type = relocation.dwarf.crossSectionRelocType(dwarf.format, cpu_arch);
                     atom_ptr.addRelocAssumeCapacity(.{
                         .r_offset = r_offset,
@@ -368,26 +335,11 @@ pub fn flush(self: *ZigObject, elf_file: *Elf, tid: Zcu.PerThread.Id) !void {
                     }, self);
                 }
                 for (unit.cross_section_relocs.items) |reloc| {
-                    const target_sym_index = switch (reloc.target_sec) {
-                        .debug_abbrev => self.debug_abbrev_index.?,
-                        .debug_aranges => self.debug_aranges_index.?,
-                        .debug_frame => self.eh_frame_index.?,
-                        .debug_info => self.debug_info_index.?,
-                        .debug_line => self.debug_line_index.?,
-                        .debug_line_str => self.debug_line_str_index.?,
-                        .debug_loclists => self.debug_loclists_index.?,
-                        .debug_rnglists => self.debug_rnglists_index.?,
-                        .debug_str => self.debug_str_index.?,
-                    };
-                    const target_sec = switch (reloc.target_sec) {
-                        inline else => |target_sec| &@field(dwarf, @tagName(target_sec)).section,
-                    };
+                    const target_sec = dwarf.getSection(reloc.target_sec);
+                    const target_sym_index = target_sec.index;
                     const target_unit = target_sec.getUnit(reloc.target_unit);
                     const r_offset = unit.off + reloc.source_off;
-                    const r_addend: i64 = @intCast(target_unit.off + reloc.target_off + (if (reloc.target_entry.unwrap()) |target_entry|
-                        target_unit.header_len + target_unit.getEntry(target_entry).assertNonEmpty(target_unit, sect, dwarf).off
-                    else
-                        0));
+                    const r_addend: i64 = @intCast(target_unit.relocTarget(target_sec, dwarf, reloc));
                     const r_type = relocation.dwarf.crossSectionRelocType(dwarf.format, cpu_arch);
                     atom_ptr.addRelocAssumeCapacity(.{
                         .r_offset = r_offset,
@@ -404,10 +356,7 @@ pub fn flush(self: *ZigObject, elf_file: *Elf, tid: Zcu.PerThread.Id) !void {
                         entry.external_relocs.items.len);
                     for (entry.cross_entry_relocs.items) |reloc| {
                         const r_offset = entry_off + reloc.source_off;
-                        const r_addend: i64 = @intCast(unit.off + reloc.target_off + (if (reloc.target_entry.unwrap()) |target_entry|
-                            unit.header_len + unit.getEntry(target_entry).assertNonEmpty(unit, sect, dwarf).off
-                        else
-                            0));
+                        const r_addend: i64 = @intCast(unit.relocTarget(sect, dwarf, reloc));
                         const r_type = relocation.dwarf.crossSectionRelocType(dwarf.format, cpu_arch);
                         atom_ptr.addRelocAssumeCapacity(.{
                             .r_offset = r_offset,
@@ -418,10 +367,7 @@ pub fn flush(self: *ZigObject, elf_file: *Elf, tid: Zcu.PerThread.Id) !void {
                     for (entry.cross_unit_relocs.items) |reloc| {
                         const target_unit = sect.getUnit(reloc.target_unit);
                         const r_offset = entry_off + reloc.source_off;
-                        const r_addend: i64 = @intCast(target_unit.off + reloc.target_off + (if (reloc.target_entry.unwrap()) |target_entry|
-                            target_unit.header_len + target_unit.getEntry(target_entry).assertNonEmpty(target_unit, sect, dwarf).off
-                        else
-                            0));
+                        const r_addend: i64 = @intCast(target_unit.relocTarget(sect, dwarf, reloc));
                         const r_type = relocation.dwarf.crossSectionRelocType(dwarf.format, cpu_arch);
                         atom_ptr.addRelocAssumeCapacity(.{
                             .r_offset = r_offset,
@@ -430,26 +376,11 @@ pub fn flush(self: *ZigObject, elf_file: *Elf, tid: Zcu.PerThread.Id) !void {
                         }, self);
                     }
                     for (entry.cross_section_relocs.items) |reloc| {
-                        const target_sym_index = switch (reloc.target_sec) {
-                            .debug_abbrev => self.debug_abbrev_index.?,
-                            .debug_aranges => self.debug_aranges_index.?,
-                            .debug_frame => self.eh_frame_index.?,
-                            .debug_info => self.debug_info_index.?,
-                            .debug_line => self.debug_line_index.?,
-                            .debug_line_str => self.debug_line_str_index.?,
-                            .debug_loclists => self.debug_loclists_index.?,
-                            .debug_rnglists => self.debug_rnglists_index.?,
-                            .debug_str => self.debug_str_index.?,
-                        };
-                        const target_sec = switch (reloc.target_sec) {
-                            inline else => |target_sec| &@field(dwarf, @tagName(target_sec)).section,
-                        };
+                        const target_sec = dwarf.getSection(reloc.target_sec);
+                        const target_sym_index = target_sec.index;
                         const target_unit = target_sec.getUnit(reloc.target_unit);
                         const r_offset = entry_off + reloc.source_off;
-                        const r_addend: i64 = @intCast(target_unit.off + reloc.target_off + (if (reloc.target_entry.unwrap()) |target_entry|
-                            target_unit.header_len + target_unit.getEntry(target_entry).assertNonEmpty(target_unit, sect, dwarf).off
-                        else
-                            0));
+                        const r_addend: i64 = @intCast(target_unit.relocTarget(target_sec, dwarf, reloc));
                         const r_type = relocation.dwarf.crossSectionRelocType(dwarf.format, cpu_arch);
                         atom_ptr.addRelocAssumeCapacity(.{
                             .r_offset = r_offset,

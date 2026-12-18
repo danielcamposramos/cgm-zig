@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Check the self-hosted ELF writer, with and without section collection.
+"""Check the ELF writer on x86-64 Linux or the dSYM on Intel macOS.
 
-Run on x86-64 Linux with LLVM's dwarfdump. --binary checks the same fixture
-after a cross-build. The linked program, the entire debug stream and the
-declaration relationships in the source unit are independent checks.
+Use --macho with Apple tools on the Mac. --binary checks a trusted native
+executable after a cross-build. Executing the program, verifying the stream,
+resolving a symbol and checking the source declarations are independent.
 """
 import argparse
 from collections import Counter
@@ -83,12 +83,45 @@ def verify_dwarf(path, dump):
     require(verification.returncode == 0 and "No errors." in report, report[-650:])
 
 
-def validate(path, dump):
+def dump_clean(command):
+    result = subprocess.run(command, text=True, capture_output=True, timeout=120)
+    require(result.returncode == 0 and not result.stderr, (command, result.stderr[:650]))
+    return result.stdout
+
+
+def check_addresses(path, debug, dump, nm):
+    # --verify omits .debug_aranges. A premature terminator can hide all
+    # remaining ranges in a CU even when the verifier reports success.
+    aranges = dump_clean([dump, "--debug-aranges", debug])
+    require("Address Range Header:" in aranges, "missing address tables")
+    ranges = [(int(begin, 16), int(end, 16)) for begin, end in
+              re.findall(r"\[(0x[0-9a-f]+), (0x[0-9a-f]+)\)", aranges)]
+    symbols = dump_clean([nm, "-n", path])
+    matches = re.findall(r"^([0-9a-fA-F]+) \S _?(dwarf_declarations\.Family\([^\n]+\)\.inspect)$",
+                         symbols, re.M)
+    require(len(matches) == 3 and len({addr for addr, _ in matches}) == 3, matches)
+    line, = (i for i, s in enumerate(SOURCE.read_text().splitlines(), 1) if "noinline fn inspect" in s)
+    for addr, name in matches:
+        pc = int(addr, 16)
+        require(sum(begin <= pc < end for begin, end in ranges) == 1, (name, addr))
+        hit = dump_clean([dump, "--lookup=0x" + addr, debug])
+        require(name in hit and re.search(rf"Line info: .*{re.escape(SOURCE.name)}.*line {line}\b", hit),
+                (name, addr, hit[-400:]))
+
+
+def validate(path, dump, nm, macho):
     result = subprocess.run([path], capture_output=True, timeout=30)
     require((result.returncode, result.stdout, result.stderr) == (0, b"", b"28\n"),
             (path, result.returncode, result.stderr[:200]))
-    verify_dwarf(path, dump)
-    text = subprocess.check_output([dump, "--debug-info", path], text=True, timeout=120)
+    debug = path
+    if macho:
+        debug = Path(str(path) + ".dSYM") / "Contents" / "Resources" / "DWARF" / path.name
+        ids = [re.findall(r"^UUID: ([0-9a-fA-F-]+) \(x86_64\)", dump_clean([dump, "--uuid", p]), re.M)
+               for p in (path, debug)]
+        require(len(ids[0]) == 1 and ids[0] == ids[1], ("missing or mismatched UUID", ids))
+    verify_dwarf(debug, dump)
+    check_addresses(path, debug, dump, nm)
+    text = dump_clean([dump, "--debug-info", debug])
     entries = parse_unit(text)
     links = inspect(entries)
     # Name and line still match after this edit. The two DWARF tags differ.
@@ -102,7 +135,7 @@ def validate(path, dump):
         require("incompatible declaration" in str(err), err)
     else:
         raise ValueError("a mismatched specification escaped validation")
-    print(f"PASS {path.name}: result 28, full DWARF, 27 instances, 10 declarations, retarget refused")
+    print(f"PASS {path.name}: result 28, full DWARF, three source lookups, 27 instances, 10 declarations, retarget refused")
 
 
 def check_unwind(z, dump, nm, work):
@@ -153,12 +186,16 @@ def main():
     source.add_argument("--binary", type=Path, help="existing trusted fixture executable to run")
     source.add_argument("--zig", type=Path, help="path to the compiler")
     p.add_argument("--assembler-zig", type=Path, help="assemble the probe separately for an LLVM-free compiler")
-    p.add_argument("--nm", default="llvm-nm-22")
+    p.add_argument("--macho", action="store_true", help="check the Intel Mac executable and its dSYM")
+    p.add_argument("--nm")
     p.add_argument("--objcopy", default="llvm-objcopy-22")
-    p.add_argument("--dwarfdump", default="llvm-dwarfdump-22")
+    p.add_argument("--dwarfdump")
     a = p.parse_args()
+    a.nm = a.nm or ("nm" if a.macho else "llvm-nm-22")
+    a.dwarfdump = a.dwarfdump or ("dwarfdump" if a.macho else "llvm-dwarfdump-22")
+    triple = "x86_64-macos-none" if a.macho else "x86_64-linux-musl"
     if a.binary is not None:
-        validate(a.binary.resolve(strict=True), a.dwarfdump)
+        validate(a.binary.resolve(strict=True), a.dwarfdump, a.nm, a.macho)
         return
     z = a.zig.resolve(strict=True)
     base = ROOT / "build-diagnostics"
@@ -172,9 +209,11 @@ def main():
         for option in ("--gc-sections", "--no-gc-sections"):
             path = work / (mode + "-" + option[2:])
             subprocess.run([z, "build-exe", "-j3", "-fno-llvm", "-O" + mode, option,
-                            "-target", "x86_64-linux-musl", "-mcpu", "baseline",
+                            "-target", triple, "-mcpu", "baseline",
                             SOURCE, "-femit-bin=" + str(path)], cwd=work, check=True, timeout=600)
-            validate(path, a.dwarfdump)
+            validate(path, a.dwarfdump, a.nm, a.macho)
+    if a.macho:
+        return
     assembler = a.assembler_zig.resolve(strict=True) if a.assembler_zig else z
     check_tls(z, assembler, a.objcopy, work)
     check_unwind(z, a.dwarfdump, a.nm, work)

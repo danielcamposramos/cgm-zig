@@ -69,7 +69,7 @@ pub const UpdateError = error{
     Io.File.ReadPositionalError ||
     Io.File.WritePositionalError;
 
-pub const RelocError = Io.File.PWriteError;
+pub const RelocError = Io.File.WritePositionalError;
 
 pub const AddressSize = enum(u8) {
     @"32" = 4,
@@ -107,6 +107,40 @@ const DebugAranges = struct {
 
     fn trailerBytes(dwarf: *Dwarf) u32 {
         return @backingInt(dwarf.address_size) * 2;
+    }
+
+    /// An all-zero address/length pair terminates the table. Spare capacity
+    /// between growing units cannot become part of the serialized tuples.
+    /// Pack toward the end so Section.trim can release the leading slack.
+    fn pack(aranges: *DebugAranges, dwarf: *Dwarf) UpdateError!void {
+        const sec = &aranges.section;
+        const io = dwarf.bin_file.comp.io;
+        const file = dwarf.getFile().?;
+        const base = sec.off(dwarf);
+        var cursor = sec.len;
+        var it = sec.last;
+        while (it.unwrap()) |index| {
+            const unit = sec.getUnit(index);
+            it = unit.prev;
+            cursor -= unit.len;
+            if (cursor == unit.off) continue;
+            assert(cursor > unit.off);
+
+            // The source and destination can overlap. Move live tuples
+            // backwards in bounded blocks. Flush writes the header and
+            // terminator at their new positions after this pass.
+            var remaining = unit.len - unit.trailer_len;
+            var buf: [4096]u8 = undefined;
+            while (remaining > unit.header_len) {
+                const n = @min(buf.len, remaining - unit.header_len);
+                remaining -= n;
+                if (try file.readPositionalAll(io, buf[0..n], base + unit.off + remaining) != n)
+                    return error.EndOfStream;
+                try file.writePositionalAll(io, buf[0..n], base + cursor + remaining);
+            }
+            unit.off = @intCast(cursor);
+        }
+        sec.trim(dwarf);
     }
 };
 
@@ -733,7 +767,8 @@ const Unit = struct {
             assert(uleb128Bytes(@backingInt(AbbrevCode.null)) == 1);
             break :fill @backingInt(AbbrevCode.null);
         } else if (sec == &dwarf.debug_aranges.section) fill: {
-            tw.splatByteAll(0, @backingInt(dwarf.address_size) * 2) catch unreachable;
+            assert(len == unit.trailer_len);
+            tw.splatByteAll(0, unit.trailer_len) catch unreachable;
             break :fill 0;
         } else if (sec == &dwarf.debug_frame.section) fill: {
             switch (dwarf.debug_frame.header.format) {
@@ -786,30 +821,31 @@ const Unit = struct {
         try dwarf.getFile().?.writePositionalAll(io, trailer_aw.written(), sec.off(dwarf) + start);
     }
 
+    /// DWARF references select a unit or one of its entries. The offset
+    /// within the target section is the same for a relocation in an object
+    /// file and for a reference written directly into a dSYM.
+    pub fn relocTarget(unit: *Unit, sec: *Section, dwarf: *Dwarf, reloc: anytype) u64 {
+        const base = @as(u64, unit.off) + reloc.target_off;
+        const index = reloc.target_entry.unwrap() orelse return base;
+        return base + unit.header_len + unit.getEntry(index).assertNonEmpty(unit, sec, dwarf).off;
+    }
+
     fn resolveRelocs(unit: *Unit, sec: *Section, dwarf: *Dwarf) RelocError!void {
         const unit_off = sec.off(dwarf) + unit.off;
         for (unit.cross_unit_relocs.items) |reloc| {
             const target_unit = sec.getUnit(reloc.target_unit);
             try dwarf.resolveReloc(
                 unit_off + reloc.source_off,
-                target_unit.off + (if (reloc.target_entry.unwrap()) |target_entry|
-                    target_unit.header_len + target_unit.getEntry(target_entry).assertNonEmpty(target_unit, sec, dwarf).off
-                else
-                    0) + reloc.target_off,
+                target_unit.relocTarget(sec, dwarf, reloc),
                 dwarf.sectionOffsetBytes(),
             );
         }
         for (unit.cross_section_relocs.items) |reloc| {
-            const target_sec = switch (reloc.target_sec) {
-                inline else => |target_sec| &@field(dwarf, @tagName(target_sec)).section,
-            };
+            const target_sec = dwarf.getSection(reloc.target_sec);
             const target_unit = target_sec.getUnit(reloc.target_unit);
             try dwarf.resolveReloc(
                 unit_off + reloc.source_off,
-                target_unit.off + (if (reloc.target_entry.unwrap()) |target_entry|
-                    target_unit.header_len + target_unit.getEntry(target_entry).assertNonEmpty(target_unit, sec, dwarf).off
-                else
-                    0) + reloc.target_off,
+                target_unit.relocTarget(target_sec, dwarf, reloc),
                 dwarf.sectionOffsetBytes(),
             );
         }
@@ -1064,7 +1100,7 @@ const Entry = struct {
         for (entry.cross_entry_relocs.items) |reloc| {
             try dwarf.resolveReloc(
                 entry_off + reloc.source_off,
-                unit.off + unit.header_len + unit.getEntry(reloc.target_entry).assertNonEmpty(unit, sec, dwarf).off + reloc.target_off,
+                unit.relocTarget(sec, dwarf, reloc),
                 dwarf.sectionOffsetBytes(),
             );
         }
@@ -1072,65 +1108,28 @@ const Entry = struct {
             const target_unit = sec.getUnit(reloc.target_unit);
             try dwarf.resolveReloc(
                 entry_off + reloc.source_off,
-                target_unit.off + (if (reloc.target_entry.unwrap()) |target_entry|
-                    target_unit.header_len + target_unit.getEntry(target_entry).assertNonEmpty(target_unit, sec, dwarf).off
-                else
-                    0) + reloc.target_off,
+                target_unit.relocTarget(sec, dwarf, reloc),
                 dwarf.sectionOffsetBytes(),
             );
         }
         for (entry.cross_section_relocs.items) |reloc| {
-            const target_sec = switch (reloc.target_sec) {
-                inline else => |target_sec| &@field(dwarf, @tagName(target_sec)).section,
-            };
+            const target_sec = dwarf.getSection(reloc.target_sec);
             const target_unit = target_sec.getUnit(reloc.target_unit);
             try dwarf.resolveReloc(
                 entry_off + reloc.source_off,
-                target_unit.off + (if (reloc.target_entry.unwrap()) |target_entry|
-                    target_unit.header_len + target_unit.getEntry(target_entry).assertNonEmpty(target_unit, sec, dwarf).off
-                else
-                    0) + reloc.target_off,
+                target_unit.relocTarget(target_sec, dwarf, reloc),
                 dwarf.sectionOffsetBytes(),
             );
         }
-        if (sec == &dwarf.debug_frame.section) switch (DebugFrame.format(dwarf)) {
-            .none, .debug_frame => {},
-            .eh_frame => return if (dwarf.bin_file.cast(.elf)) |elf_file| {
-                const zo = elf_file.zigObjectPtr().?;
-                const shndx = zo.symbol(sec.index).atom(elf_file).?.output_section_index;
-                const entry_addr: i64 = @intCast(entry_off - sec.off(dwarf) + elf_file.shdrs.items[shndx].sh_addr);
-                for (entry.external_relocs.items) |reloc| {
-                    const symbol = zo.symbol(reloc.target_sym);
-                    try dwarf.resolveReloc(
-                        entry_off + reloc.source_off,
-                        @bitCast((symbol.address(.{}, elf_file) + @as(i64, @intCast(reloc.target_off))) -
-                            (entry_addr + reloc.source_off + 4)),
-                        4,
-                    );
-                }
-            } else unreachable,
-        };
-        if (dwarf.bin_file.cast(.elf)) |elf_file| {
-            const zo = elf_file.zigObjectPtr().?;
-            for (entry.external_relocs.items) |reloc| {
-                const symbol = zo.symbol(reloc.target_sym);
-                try dwarf.resolveReloc(
-                    entry_off + reloc.source_off,
-                    @bitCast(symbol.address(.{}, elf_file) + @as(i64, @intCast(reloc.target_off)) -
-                        if (symbol.flags.is_tls) elf_file.dtpAddress() else 0),
-                    @backingInt(dwarf.address_size),
-                );
-            }
-        } else if (dwarf.bin_file.cast(.macho)) |macho_file| {
-            const zo = macho_file.getZigObject().?;
-            for (entry.external_relocs.items) |reloc| {
-                const ref = zo.getSymbolRef(reloc.target_sym, macho_file);
-                try dwarf.resolveReloc(
-                    entry_off + reloc.source_off,
-                    ref.getSymbol(macho_file).?.getAddress(.{}, macho_file) + @as(i64, @intCast(reloc.target_off)),
-                    @backingInt(dwarf.address_size),
-                );
-            }
+        const macho_file = dwarf.bin_file.cast(.macho).?;
+        const zo = macho_file.getZigObject().?;
+        for (entry.external_relocs.items) |reloc| {
+            const ref = zo.getSymbolRef(@backingInt(reloc.target_sym), macho_file);
+            try dwarf.resolveReloc(
+                entry_off + reloc.source_off,
+                ref.getSymbol(macho_file).?.getAddress(.{}, macho_file) + reloc.target_off,
+                @backingInt(dwarf.address_size),
+            );
         }
     }
 };
@@ -2374,55 +2373,25 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
     };
 }
 
+pub fn getSection(dwarf: *Dwarf, index: Section.Index) *Section {
+    return switch (index) {
+        inline else => |tag| &@field(dwarf, @tagName(tag)).section,
+    };
+}
+
 pub fn reloadSectionMetadata(dwarf: *Dwarf) void {
     if (dwarf.bin_file.cast(.macho)) |macho_file| {
-        if (macho_file.d_sym) |*d_sym| {
-            for ([_]*Section{
-                &dwarf.debug_abbrev.section,
-                &dwarf.debug_aranges.section,
-                &dwarf.debug_info.section,
-                &dwarf.debug_line.section,
-                &dwarf.debug_line_str.section,
-                &dwarf.debug_loclists.section,
-                &dwarf.debug_rnglists.section,
-                &dwarf.debug_str.section,
-            }, [_]u8{
-                d_sym.debug_abbrev_section_index.?,
-                d_sym.debug_aranges_section_index.?,
-                d_sym.debug_info_section_index.?,
-                d_sym.debug_line_section_index.?,
-                d_sym.debug_line_str_section_index.?,
-                d_sym.debug_loclists_section_index.?,
-                d_sym.debug_rnglists_section_index.?,
-                d_sym.debug_str_section_index.?,
-            }) |sec, sect_index| {
-                const header = &d_sym.sections.items[sect_index];
-                sec.index = sect_index;
-                sec.len = header.size;
-            }
-        } else {
-            for ([_]*Section{
-                &dwarf.debug_abbrev.section,
-                &dwarf.debug_aranges.section,
-                &dwarf.debug_info.section,
-                &dwarf.debug_line.section,
-                &dwarf.debug_line_str.section,
-                &dwarf.debug_loclists.section,
-                &dwarf.debug_rnglists.section,
-                &dwarf.debug_str.section,
-            }, [_]u8{
-                macho_file.debug_abbrev_sect_index.?,
-                macho_file.debug_aranges_sect_index.?,
-                macho_file.debug_info_sect_index.?,
-                macho_file.debug_line_sect_index.?,
-                macho_file.debug_line_str_sect_index.?,
-                macho_file.debug_loclists_sect_index.?,
-                macho_file.debug_rnglists_sect_index.?,
-                macho_file.debug_str_sect_index.?,
-            }) |sec, sect_index| {
-                const header = &macho_file.sections.items(.header)[sect_index];
-                sec.index = sect_index;
-                sec.len = header.size;
+        inline for (std.enums.values(Section.Index)) |index| {
+            if (index == .debug_frame) continue;
+            const sec = dwarf.getSection(index);
+            if (macho_file.d_sym) |*d_sym| {
+                const id = @field(d_sym, @tagName(index) ++ "_section_index").?;
+                sec.index = id;
+                sec.len = d_sym.sections.items[id].size;
+            } else {
+                const id = @field(macho_file, @tagName(index) ++ "_sect_index").?;
+                sec.index = id;
+                sec.len = macho_file.sections.items(.header)[id].size;
             }
         }
     }
@@ -2431,28 +2400,11 @@ pub fn reloadSectionMetadata(dwarf: *Dwarf) void {
 pub fn initMetadata(dwarf: *Dwarf) UpdateError!void {
     if (dwarf.bin_file.cast(.elf)) |elf_file| {
         const zo = elf_file.zigObjectPtr().?;
-        for ([_]*Section{
-            &dwarf.debug_abbrev.section,
-            &dwarf.debug_aranges.section,
-            &dwarf.debug_frame.section,
-            &dwarf.debug_info.section,
-            &dwarf.debug_line.section,
-            &dwarf.debug_line_str.section,
-            &dwarf.debug_loclists.section,
-            &dwarf.debug_rnglists.section,
-            &dwarf.debug_str.section,
-        }, [_]u32{
-            zo.debug_abbrev_index.?,
-            zo.debug_aranges_index.?,
-            zo.eh_frame_index.?,
-            zo.debug_info_index.?,
-            zo.debug_line_index.?,
-            zo.debug_line_str_index.?,
-            zo.debug_loclists_index.?,
-            zo.debug_rnglists_index.?,
-            zo.debug_str_index.?,
-        }) |sec, sym_index| {
-            sec.index = sym_index;
+        inline for (std.enums.values(Section.Index)) |index| {
+            dwarf.getSection(index).index = switch (index) {
+                .debug_frame => zo.eh_frame_index.?,
+                else => @field(zo, @tagName(index) ++ "_index").?,
+            };
         }
     }
     dwarf.reloadSectionMetadata();
@@ -3303,7 +3255,6 @@ fn updateConstIncompleteInner(dwarf: *Dwarf, pt: Zcu.PerThread, debug_const_inde
     const unit, const entry = dwarf.values.items[@backingInt(debug_const_index)];
 
     for ([_]*Section{
-        &dwarf.debug_aranges.section,
         &dwarf.debug_aranges.section,
         &dwarf.debug_info.section,
         &dwarf.debug_line.section,
@@ -4670,6 +4621,7 @@ fn flushWriterError(dwarf: *Dwarf, pt: Zcu.PerThread) (UpdateError || Writer.Err
     defer header_aw.deinit();
     const hw = &header_aw.writer;
     if (dwarf.debug_aranges.section.dirty) {
+        try dwarf.debug_aranges.pack(dwarf);
         for (dwarf.debug_aranges.section.units.items, 0..) |*unit_ptr, unit_index| {
             const unit: Unit.Index = @fromBackingInt(@intCast(unit_index));
             unit_ptr.clear();
@@ -4996,18 +4948,14 @@ fn flushWriterError(dwarf: *Dwarf, pt: Zcu.PerThread) (UpdateError || Writer.Err
     assert(!dwarf.debug_str.section.dirty);
 }
 
-pub fn resolveRelocs(dwarf: *Dwarf) RelocError!void {
-    for ([_]*Section{
-        &dwarf.debug_abbrev.section,
-        &dwarf.debug_aranges.section,
-        &dwarf.debug_frame.section,
-        &dwarf.debug_info.section,
-        &dwarf.debug_line.section,
-        &dwarf.debug_line_str.section,
-        &dwarf.debug_loclists.section,
-        &dwarf.debug_rnglists.section,
-        &dwarf.debug_str.section,
-    }) |sec| try sec.resolveRelocs(dwarf);
+/// Only a final Mach-O image has a separate dSYM. ELF expresses these
+/// references as ordinary object relocations in Elf.ZigObject.flush.
+pub fn resolveDsymRelocs(dwarf: *Dwarf) RelocError!void {
+    assert(dwarf.bin_file.cast(.macho).?.d_sym != null);
+    for (std.enums.values(Section.Index)) |index| {
+        if (index == .debug_frame) continue; // No frame section in the bundle.
+        try dwarf.getSection(index).resolveRelocs(dwarf);
+    }
 }
 
 fn DeclValEnum(comptime T: type) type {

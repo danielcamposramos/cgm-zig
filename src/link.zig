@@ -840,11 +840,15 @@ pub const File = struct {
     fn updateContainerType(base: *File, pt: Zcu.PerThread, ty: InternPool.Index, success: bool) Error!void {
         assert(pt.zcu.llvm_object == null);
         switch (base.tag) {
-            .lld => unreachable,
-            else => {},
-            inline .elf, .elf2, .c, .coff => |tag| {
-                dev.check(tag.devFeature());
-                return @as(*tag.Type(), @fieldParentPtr("base", base)).updateContainerType(pt, ty, success);
+            .lld, .plan9 => unreachable,
+            inline else => |tag| {
+                // A linker which tracks resolved containers opts in at its
+                // own type. A second list here can silently omit a consumer.
+                const Backend = tag.Type();
+                if (@hasDecl(Backend, "updateContainerType")) {
+                    dev.check(tag.devFeature());
+                    return @as(*Backend, @fieldParentPtr("base", base)).updateContainerType(pt, ty, success);
+                }
             },
         }
     }

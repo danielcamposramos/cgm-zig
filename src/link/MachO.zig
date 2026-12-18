@@ -2988,6 +2988,11 @@ pub fn updateNav(self: *MachO, pt: Zcu.PerThread, nav: InternPool.Nav.Index) lin
     return self.getZigObject().?.updateNav(self, pt, nav);
 }
 
+pub fn updateContainerType(self: *MachO, pt: Zcu.PerThread, ty: InternPool.Index, success: bool) link.Error!void {
+    const zo = self.getZigObject().?;
+    if (zo.dwarf) |*dwarf| try dwarf.updateContainerType(pt, ty, success);
+}
+
 pub fn updateLineNumber(self: *MachO, pt: Zcu.PerThread, inst: InternPool.TrackedInst.Index, line: u32) link.Error!void {
     return self.getZigObject().?.updateLineNumber(pt, inst, line);
 }

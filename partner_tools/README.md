@@ -25,7 +25,7 @@ top-level, collision-proof by name.
 | `source_locations.py` | Exercise source diagnostics, a flipped map kind, payload corruption and surplus bytes with the compiler |
 | `machine_tree_controls.py` | Verify both line modes, all generated projections, path guards and read-only behavior |
 | `const_signature_oracle.py` | Compare five independent compiler traces. Each process must report signatures |
-| `dwarf_declarations.py` | Validate shared declarations, ELF collection, both TLS widths and a live stack trace with the x86-64 Linux compiler and LLVM 22 |
+| `dwarf_declarations.py` | Check 27 instances, three source lookups, address ranges and a rejected reference. Linux adds collection, TLS and unwinding. On an Intel Mac use `--macho` to check the dSYM and image UUID with Apple tools. |
 | `dwoid_completeness.py` | Compare emitted debug files to the compiler trace with LLVM 22 and a missing-path control |
 | `c9_p2_controls.py` | Check the fixture contract, then use `--run /absolute/path/to/zig` for the 53 executable controls |
 | `graph_replay.py` | Generate a module graph of configurable depth. Change one shared input, run the program and validate every fixture edge |
