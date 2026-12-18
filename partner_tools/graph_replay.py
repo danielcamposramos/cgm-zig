@@ -81,21 +81,30 @@ def validate_graph(graph, modules):
     print(f"graph {len(seen)}/{len(modules)} fixture modules, {count}/{sum(map(len, modules.values()))} edges")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--zig", type=Path, required=True)
+def dimensions(parser):
     parser.add_argument("--fanout", type=int, default=6)
     parser.add_argument("--depth", type=int, default=4)
     parser.add_argument("--jobs", type=int, default=3)
-    parser.add_argument("--stock", action="store_true", help="Only use flags shared with upstream")
-    args = parser.parse_args()
-    zig = args.zig.resolve(strict=True)
+
+
+def workspace():
     home = Path(__file__).resolve().parents[1] / "build-graphs"
     home.mkdir(exist_ok=True)
     work = Path(tempfile.mkdtemp(dir=home))
     for key, sub in (("ZIG_GLOBAL_CACHE_DIR", "global"), ("ZIG_LOCAL_CACHE_DIR", "local"), ("TMPDIR", "tmp")):
         (home / sub).mkdir(exist_ok=True)
         os.environ.setdefault(key, str(home / sub))
+    return work
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--zig", type=Path, required=True)
+    dimensions(parser)
+    parser.add_argument("--stock", action="store_true", help="Only use flags shared with upstream")
+    args = parser.parse_args()
+    zig = args.zig.resolve(strict=True)
+    work = workspace()
     subprocess.run([zig, "version"], check=True)
     print("receipts", work, flush=True)
     modules, constant, leaves, missing = generate(work, args.fanout, args.depth, args.jobs)
