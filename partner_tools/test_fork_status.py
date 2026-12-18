@@ -123,5 +123,45 @@ class ToolchainReportTests(unittest.TestCase):
         self.assertEqual(sha256_file(fork_status.__file__), before)
 
 
+class SourceImportTests(unittest.TestCase):
+    def test_second_parent_import_is_the_comparison_point(self):
+        ledger = fork_status.patches_ledger
+        base, port, docs, update = ("1" * 40, "2" * 40, "3" * 40, "4" * 40)
+        history = [
+            "false", base, "\n".join([port, docs, update]), update,
+            "src/ported.zig\0", "port\nUpstream-Status: carried\n",
+            "", "test/regression.zig\0", "regression\n",
+        ]
+        with mock.patch.object(ledger, "run", side_effect=history) as git:
+            actual, patches = ledger.derive()
+        self.assertEqual(actual, base)
+        self.assertEqual([entry["sha"] for entry in patches], [port, update])
+        self.assertEqual(patches[0]["status"], "Upstream-Status: carried")
+        self.assertIn("UNKNOWN", patches[1]["status"])
+        commands = [call.args[0] for call in git.call_args_list]
+        steps = next(command for command in commands if command[1] == "rev-list")
+        self.assertIn("--ancestry-path", steps)
+        self.assertIn("--first-parent", steps)
+        comparisons = [command[5:7] for command in commands if command[1] == "diff"]
+        self.assertEqual(comparisons, [[base, port], [port, docs], [docs, update]])
+
+    def test_shallow_history_cannot_claim_no_patches(self):
+        ledger = fork_status.patches_ledger
+        with mock.patch.object(ledger, "run", return_value="true\n"):
+            with self.assertRaises(ledger.HistoryError):
+                ledger.derive()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                fork_status.section_patchset(fork_status.section_base())
+            self.assertIn("base: UNKNOWN", out.getvalue())
+            self.assertIn("patchset: UNKNOWN", out.getvalue())
+
+    def test_incomplete_walk_is_rejected(self):
+        ledger = fork_status.patches_ledger
+        with mock.patch.object(ledger, "run", side_effect=["", "2" * 40]):
+            with self.assertRaises(ledger.HistoryError):
+                ledger.integration_path("1" * 40)
+
+
 if __name__ == "__main__":
     unittest.main()

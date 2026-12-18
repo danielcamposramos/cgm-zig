@@ -22,7 +22,7 @@ top-level, collision-proof by name.
 | `repro.py` | Fire a stored args-file compile under `/usr/bin/time -v`, print the receipt block |
 | `oracle_lib.py` | Anchored-edit / negative-control / revert-sha-verified helpers |
 | `oracle_conventions.md` | The PRE/POST + fired-control idiom, written down |
-| `patches_ledger.py` | The patchset, derived from git log, with Upstream-Status per patch |
+| `patches_ledger.py` | Compare the upstream import to the integrated port and each following first-parent change, including merge resolutions and Upstream-Status |
 
 All tools accept `--help`; `fork_status.py`, `oracle_lib.py` and
 `patches_ledger.py` accept `--self-test`.

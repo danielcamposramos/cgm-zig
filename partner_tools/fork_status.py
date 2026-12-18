@@ -3,9 +3,8 @@
 
 Reports, with honest denominators and UNKNOWN-never-zero:
   1. TOOLCHAIN — resolve the promoted authority; identify production and reference.
-  2. BASE      — the pinned upstream import (root commit) this patchset stands on.
-  3. PATCHSET  — commits that touch upstream code (src/, lib/, stage1/, tools/,
-                 build.zig*) since the base, i.e. the actual divergence.
+  2. BASE      — the latest upstream source import this patchset stands on.
+  3. PATCHSET  — integrated changes to upstream paths since that import.
   4. TREE      — working-tree cleanliness, branch/upstream sync.
 
 House rules implemented here: an absent instrument is reported UNKNOWN (never
@@ -22,17 +21,18 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
+if __package__:
+    from . import patches_ledger
+else:
+    import patches_ledger
+
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # PROMOTED/zig is the station's promotion authority (PROMOTED/RECORD.md).
 # Resolve it at report time: a version string alone cannot distinguish two
-# patched 0.16.0 binaries. The old build-safe binary is only a reference and
+# patched binaries. The old build-safe binary is only a reference and
 # must never stand in for a missing or broken production pointer.
 PROMOTED = os.path.join(REPO, "PROMOTED", "zig")
 REFERENCE_STAGE3 = os.path.join(REPO, "build-safe", "stage3", "bin", "zig")
-# Paths that count as "upstream code" for divergence purposes. Everything else
-# (docs/, partner_tools/, .claude/, PROVENANCE.md, ...) is fork-side material
-# that upstream never shipped, so it is not divergence in the rebase sense.
-UPSTREAM_CODE = ["src", "lib", "stage1", "tools", "cmake", "build.zig", "build.zig.zon", "CMakeLists.txt", "bootstrap.c"]
 
 
 def run(args, cwd=REPO):
@@ -99,43 +99,39 @@ def section_toolchain():
 
 
 def base_commit():
-    rc, out = run(["git", "rev-list", "--max-parents=0", "HEAD"])
-    if rc != 0 or not out:
-        return None, None
-    root = out.splitlines()[-1].strip()
-    rc, subj = run(["git", "log", "-1", "--format=%s", root])
-    return root, subj if rc == 0 else "UNKNOWN"
+    try:
+        base = patches_ledger.base_commit()
+    except patches_ledger.HistoryError as err:
+        return None, str(err)
+    rc, subj = run(["git", "log", "-1", "--format=%s", base])
+    return base, subj if rc == 0 else "UNKNOWN"
 
 
 def section_base():
     print("== BASE ==")
-    root, subj = base_commit()
-    if root is None:
-        print("base: UNKNOWN — git rev-list failed; is this a git checkout?")
+    base, subj = base_commit()
+    if base is None:
+        print(f"base: UNKNOWN — {subj}")
         return None
-    print(f"root commit: {root[:12]}  \"{subj}\"")
-    return root
+    print(f'upstream import: {base[:12]}  "{subj}"')
+    return base
 
 
-def section_patchset(root):
+def section_patchset(base):
     print("== PATCHSET (divergence against upstream code paths) ==")
-    if root is None:
+    if base is None:
         print("patchset: UNKNOWN — no base commit resolved")
         return
-    rc, out = run(["git", "log", "--no-merges", "--format=%H%x09%s",
-                   f"{root}..HEAD", "--"] + UPSTREAM_CODE)
-    if rc != 0:
-        print(f"patchset: UNKNOWN — git log exited {rc}")
+    try:
+        steps = patches_ledger.integration_path(base)
+        entries = patches_ledger.changes(base, steps)
+    except patches_ledger.HistoryError as err:
+        print(f"patchset: UNKNOWN — {err}")
         return
-    lines = [l for l in out.splitlines() if l.strip()]
-    rc2, total = run(["git", "rev-list", "--count", "--no-merges", f"{root}..HEAD"])
-    total_s = total if rc2 == 0 else "UNKNOWN"
-    print(f"patch commits touching upstream code: {len(lines)} of {total_s} non-merge commits since base")
-    for l in lines:
-        sha, subj = l.split("\t", 1)
-        print(f"  {sha[:12]}  {subj}")
-    if not lines:
-        print("  (none — the fork currently carries zero upstream-code divergence)")
+    print(f"changes touching upstream code: {len(entries)} of {len(steps)} "
+          "first-parent integrations since import")
+    for entry in entries:
+        print(f"  {entry['sha'][:12]}  {entry['subject']}")
 
 
 def section_tree():
