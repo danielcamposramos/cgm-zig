@@ -341,31 +341,20 @@ pub fn emitMir(emit: *Emit) Error!void {
                             else => unreachable,
                         }
                     } else if (emit.bin_file.cast(.macho)) |_| switch (lowered_inst.encoding.mnemonic) {
-                        .lea => {
+                        .lea, .mov => {
+                            const Tlv = @import("abi.zig").MachOTlv;
                             try emit.encodeInst(try .new(.none, .mov, &.{
-                                .{ .reg = .rdi },
+                                .{ .reg = Tlv.descriptor },
                                 .{ .mem = .initRip(.ptr, 0) },
                             }, emit.lower.target), reloc_info);
                             try emit.encodeInst(try .new(.none, .call, &.{
-                                .{ .mem = .initSib(.qword, .{ .base = .{ .reg = .rdi } }) },
+                                .{ .mem = .initSib(.qword, .{ .base = .{ .reg = Tlv.descriptor } }) },
                             }, emit.lower.target), &.{});
-                            try emit.encodeInst(try .new(.none, .mov, &.{
-                                lowered_inst.ops[0],
-                                .{ .reg = .rax },
-                            }, emit.lower.target), &.{});
-                        },
-                        .mov => {
-                            try emit.encodeInst(try .new(.none, .mov, &.{
-                                .{ .reg = .rdi },
-                                .{ .mem = .initRip(.ptr, 0) },
-                            }, emit.lower.target), reloc_info);
-                            try emit.encodeInst(try .new(.none, .call, &.{
-                                .{ .mem = .initSib(.qword, .{ .base = .{ .reg = .rdi } }) },
-                            }, emit.lower.target), &.{});
-                            try emit.encodeInst(try .new(.none, .mov, &.{
-                                lowered_inst.ops[0],
-                                .{ .mem = .initSib(.qword, .{ .base = .{ .reg = .rax } }) },
-                            }, emit.lower.target), &.{});
+                            const result: Instruction.Operand = if (lowered_inst.encoding.mnemonic == .lea)
+                                .{ .reg = Tlv.result }
+                            else
+                                .{ .mem = .initSib(.qword, .{ .base = .{ .reg = Tlv.result } }) };
+                            try emit.encodeInst(try .new(.none, .mov, &.{ lowered_inst.ops[0], result }, emit.lower.target), &.{});
                         },
                         else => unreachable,
                     } else if (emit.bin_file.cast(.coff)) |coff| {

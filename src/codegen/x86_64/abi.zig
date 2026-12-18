@@ -497,6 +497,15 @@ pub const SysV = struct {
     pub const c_abi_sse_return_regs = sse_avx_regs[0..4];
 };
 
+/// A Mach-O thread-local lookup materializes the descriptor address
+/// before calling its resolver. Even a resolver preserving its argument
+/// cannot restore the value that occupied that register before the load.
+pub const MachOTlv = struct {
+    pub const descriptor = SysV.c_abi_int_param_regs[0];
+    pub const result = SysV.c_abi_int_return_regs[0];
+    pub const clobbers = [_]Register{ descriptor, result };
+};
+
 pub const Win64 = struct {
     /// Note that .rsp and .rbp also belong to this set, however, we never expect to use them
     /// for anything else but stack offset tracking therefore we exclude them from this set.
