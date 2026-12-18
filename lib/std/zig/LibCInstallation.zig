@@ -356,7 +356,11 @@ fn findNativeIncludeDirPosix(self: *LibCInstallation, gpa: Allocator, io: Io, ar
 
         if (self.sys_include_dir == null) {
             if (search_dir.access(io, sys_include_dir_example_file, .{})) |_| {
-                self.sys_include_dir = try gpa.dupe(u8, search_path);
+                const sys_root = if (builtin.target.os.tag == .linux and args.target.os.tag == .linux)
+                    linuxSysRoot(io, search_dir, search_path, sys_include_dir_example_file, search_paths.items)
+                else
+                    search_path;
+                self.sys_include_dir = try gpa.dupe(u8, sys_root);
             } else |err| switch (err) {
                 error.FileNotFound => {},
                 else => return error.FileSystem,
@@ -370,6 +374,54 @@ fn findNativeIncludeDirPosix(self: *LibCInstallation, gpa: Allocator, io: Io, ar
     }
 
     return error.LibCStdLibHeaderNotFound;
+}
+
+/// A common header tree may forward sys/errno.h to a multiarch tree
+/// without forwarding asm/. Preserve the original winner unless the C
+/// compiler lists the actual header owner and that root fills the gap.
+fn linuxSysRoot(io: Io, dir: Io.Dir, original: []const u8, comptime header: []const u8, listed: []const []const u8) []const u8 {
+    if (dir.access(io, "asm/types.h", .{})) |_| return original else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return original,
+    }
+
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const len = dir.realPathFile(io, header, &buf) catch return original;
+    const owner = std.mem.cutSuffix(u8, buf[0..len], "/" ++ header) orelse return original;
+    for (listed) |line| {
+        const path = std.mem.trimStart(u8, line, " ");
+        if (!std.mem.eql(u8, path, owner)) continue;
+        var candidate = Io.Dir.cwd().openDir(io, path, .{}) catch return original;
+        defer candidate.close(io);
+        candidate.access(io, "asm/types.h", .{}) catch return original;
+        return path;
+    }
+    return original;
+}
+
+test "Linux multiarch selects only a listed owner of the same system header" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    const header = "sys/errno.h";
+    try dir.createDirPath(io, "sys");
+    try dir.createDirPath(io, "arch/sys");
+    try dir.createDirPath(io, "arch/asm");
+    try dir.writeFile(io, .{ .sub_path = "arch/sys/errno.h", .data = "" });
+    try dir.symLink(io, "../arch/sys/errno.h", header, .{});
+    const arch = try dir.realPathFileAlloc(io, "arch", std.testing.allocator);
+    defer std.testing.allocator.free(arch);
+
+    // An incomplete owner or an owner absent from the CC list must lose.
+    try std.testing.expectEqualStrings("common", linuxSysRoot(io, dir, "common", header, &.{arch}));
+    try dir.writeFile(io, .{ .sub_path = "arch/asm/types.h", .data = "" });
+    try std.testing.expectEqualStrings("common", linuxSysRoot(io, dir, "common", header, &.{}));
+    try std.testing.expectEqualStrings(arch, linuxSysRoot(io, dir, "common", header, &.{arch}));
+    try dir.createDirPath(io, "asm");
+    try dir.writeFile(io, .{ .sub_path = "asm/types.h", .data = "" });
+    try std.testing.expectEqualStrings("common", linuxSysRoot(io, dir, "common", header, &.{arch}));
 }
 
 fn findNativeIncludeDirWindows(
