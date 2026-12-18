@@ -10,7 +10,7 @@
 //! cheapest possible hook for a pure *declared graph* dump -- with one caveat: this point
 //! is strictly pre-AstGen, so per-module file membership (which files besides the root a
 //! module ends up pulling in) is not yet knowable here. This emitter therefore reports
-//! only what `module_roots` and each `Package.Module` already carry -- module identity,
+//! only what `module_roots` and each `Module` already carry -- module identity,
 //! declared root/root_src_path, dependency edges, and the per-module knobs that matter for
 //! caching -- and does not attempt to enumerate files. A later stage needing file-level
 //! data will need a different, post-AstGen hook.
@@ -34,9 +34,9 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Compilation = @import("../Compilation.zig");
 const Zcu = @import("../Zcu.zig");
-const Package = @import("../Package.zig");
+const Module = @import("../Module.zig");
 
-/// One node in the emitted graph: a single resolved `Package.Module`.
+/// One node in the emitted graph: a single resolved `Module`.
 const ModuleNode = struct {
     /// Index into `zcu.module_roots` at serialization time. Stable within this document
     /// only. Deliberately not keyed by `fully_qualified_name`, which is a caller
@@ -54,13 +54,13 @@ const ModuleNode = struct {
     deps: []const DepEdge,
 };
 
-/// One entry of `Package.Module.deps`: the import name the *importing* module uses,
+/// One entry of `Module.deps`: the import name the *importing* module uses,
 /// resolved to the dependency module.
 const DepEdge = struct {
     import_name: []const u8,
     /// Null only if the dependency module was not found in `module_roots` at this hook.
-    /// `Package.Module.deps` never stores the std/root/builtin shortcuts (see
-    /// `Package/Module.zig`'s doc comment on `deps`), and `module_roots` is documented to
+    /// `Module.deps` never stores the std/root/builtin shortcuts (see
+    /// `Module.zig`'s doc comment on `deps`), and `module_roots` is documented to
     /// contain all modules including builtins (`Zcu.zig`'s doc comment on
     /// `module_roots`) -- but INTERNALS_MAP.md open question 2 flags that the exact
     /// window in which builtins are present was not empirically pinned down. Recording
@@ -91,7 +91,7 @@ const Graph = struct {
 pub fn buildJson(arena: Allocator, comp: *Compilation, zcu: *Zcu) Allocator.Error![]const u8 {
     const mods = zcu.module_roots.keys();
 
-    var index_of: std.AutoHashMapUnmanaged(*Package.Module, usize) = .empty;
+    var index_of: std.AutoHashMapUnmanaged(*Module, usize) = .empty;
     try index_of.ensureTotalCapacity(arena, @intCast(mods.len));
     for (mods, 0..) |mod, i| index_of.putAssumeCapacity(mod, i);
 

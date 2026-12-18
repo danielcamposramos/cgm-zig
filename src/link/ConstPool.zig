@@ -15,10 +15,10 @@
 /// * ensure that any `get` call is eventually followed by a `flushPending` call
 const ConstPool = @This();
 
-values: std.AutoArrayHashMapUnmanaged(InternPool.Index, void),
+values: std.array_hash_map.Auto(InternPool.Index, void),
 pending: std.ArrayList(Index),
-complete_containers: std.AutoArrayHashMapUnmanaged(InternPool.Index, void),
-container_deps: std.AutoArrayHashMapUnmanaged(InternPool.Index, ContainerDepEntry.Index),
+complete_containers: std.array_hash_map.Auto(InternPool.Index, void),
+container_deps: std.array_hash_map.Auto(InternPool.Index, ContainerDepEntry.Index),
 container_dep_entries: std.ArrayList(ContainerDepEntry),
 /// Parallel to `values`: the CROSS-PROCESS content signature of each pooled
 /// constant's type. Dense, same index space as `Index`, appended in `get`.
@@ -83,14 +83,26 @@ const max_signature_depth: u8 = 16;
 pub const Index = enum(u32) {
     _,
     pub fn val(i: Index, pool: *const ConstPool) InternPool.Index {
-        return pool.values.keys()[@intFromEnum(i)];
+        return pool.values.keys()[@backingInt(i)];
     }
 };
 
 pub const User = union(enum) {
-    dwarf: *@import("Dwarf.zig"),
+    elf: *@import("Dwarf.zig"),
+    elf2: *@import("Elf2.zig"),
+    macho: *@import("Dwarf.zig"),
     c: *@import("C.zig"),
     llvm: @import("../codegen/llvm.zig").Object.Ptr,
+
+    fn devFeature(tag: @typeInfo(User).@"union".tag_type.?) dev.Feature {
+        return switch (tag) {
+            .elf => .elf_linker,
+            .elf2 => .elf2_linker,
+            .macho => .macho_linker,
+            .c => .c_linker,
+            .llvm => .llvm_backend,
+        };
+    }
 
     /// Inform the debug info implementation that the new constant `val` was added to the pool at
     /// the given index (which equals the current pool length) due to a `get` call. It is guaranteed
@@ -101,9 +113,12 @@ pub const User = union(enum) {
         pt: Zcu.PerThread,
         index: Index,
         val: InternPool.Index,
-    ) Allocator.Error!void {
+    ) link.Error!void {
         switch (user) {
-            inline else => |impl| return impl.addConst(pt, index, val),
+            inline else => |impl, tag| {
+                dev.check(devFeature(tag));
+                return impl.addConst(pt, index, val);
+            },
         }
     }
 
@@ -116,9 +131,12 @@ pub const User = union(enum) {
         pt: Zcu.PerThread,
         index: Index,
         val: InternPool.Index,
-    ) Allocator.Error!void {
+    ) link.Error!void {
         switch (user) {
-            inline else => |impl| return impl.updateConst(pt, index, val),
+            inline else => |impl, tag| {
+                dev.check(devFeature(tag));
+                return impl.updateConst(pt, index, val);
+            },
         }
     }
 
@@ -132,9 +150,12 @@ pub const User = union(enum) {
         pt: Zcu.PerThread,
         index: Index,
         val: InternPool.Index,
-    ) Allocator.Error!void {
+    ) link.Error!void {
         switch (user) {
-            inline else => |impl| return impl.updateConstIncomplete(pt, index, val),
+            inline else => |impl, tag| {
+                dev.check(devFeature(tag));
+                return impl.updateConstIncomplete(pt, index, val);
+            },
         }
     }
 };
@@ -150,15 +171,15 @@ const ContainerDepEntry = extern struct {
             fn unwrap(o: Optional) ?ContainerDepEntry.Index {
                 return switch (o) {
                     .none => null,
-                    else => @enumFromInt(@intFromEnum(o)),
+                    else => @fromBackingInt(@intCast(@backingInt(o))),
                 };
             }
         };
         fn toOptional(i: ContainerDepEntry.Index) Optional {
-            return @enumFromInt(@intFromEnum(i));
+            return @fromBackingInt(@intCast(@backingInt(i)));
         }
         fn ptr(i: ContainerDepEntry.Index, pool: *ConstPool) *ContainerDepEntry {
-            return &pool.container_dep_entries.items[@intFromEnum(i)];
+            return &pool.container_dep_entries.items[@backingInt(i)];
         }
     };
 };
@@ -171,12 +192,12 @@ pub fn updateContainerType(
     user: User,
     container_ty: InternPool.Index,
     success: bool,
-) Allocator.Error!void {
+) link.Error!void {
     if (success) {
         const gpa = pt.zcu.comp.gpa;
         try pool.complete_containers.put(gpa, container_ty, {});
     } else {
-        _ = pool.complete_containers.fetchSwapRemove(container_ty);
+        _ = pool.complete_containers.swapRemove(container_ty);
     }
     var opt_dep = pool.container_deps.get(container_ty);
     while (opt_dep) |dep| : (opt_dep = dep.ptr(pool).next.unwrap()) {
@@ -186,12 +207,12 @@ pub fn updateContainerType(
 
 /// After this is called, there may be a constant for which debug information (complete or not) has
 /// not yet been emitted, so the user must call `flushPending` at some point after this call.
-pub fn get(pool: *ConstPool, pt: Zcu.PerThread, user: User, val: InternPool.Index) Allocator.Error!ConstPool.Index {
+pub fn get(pool: *ConstPool, pt: Zcu.PerThread, user: User, val: InternPool.Index) link.Error!ConstPool.Index {
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
     const gpa = zcu.comp.gpa;
     const gop = try pool.values.getOrPut(gpa, val);
-    const index: ConstPool.Index = @enumFromInt(gop.index);
+    const index: ConstPool.Index = @fromBackingInt(@intCast(gop.index));
     if (!gop.found_existing) {
         const ty: Type = switch (ip.typeOf(val)) {
             .type_type => if (ip.isUndef(val)) .type else .fromInterned(val),
@@ -208,13 +229,16 @@ pub fn get(pool: *ConstPool, pt: Zcu.PerThread, user: User, val: InternPool.Inde
     }
     return index;
 }
-pub fn flushPending(pool: *ConstPool, pt: Zcu.PerThread, user: User) Allocator.Error!void {
+pub fn getIfExists(pool: *ConstPool, val: InternPool.Index) ?ConstPool.Index {
+    return @fromBackingInt(@intCast(pool.values.getIndex(val) orelse return null));
+}
+pub fn flushPending(pool: *ConstPool, pt: Zcu.PerThread, user: User) link.Error!void {
     while (pool.pending.pop()) |pending_ty| {
         try pool.update(pt, user, pending_ty);
     }
 }
 
-fn update(pool: *ConstPool, pt: Zcu.PerThread, user: User, index: ConstPool.Index) Allocator.Error!void {
+fn update(pool: *ConstPool, pt: Zcu.PerThread, user: User, index: ConstPool.Index) link.Error!void {
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
     const val = index.val(pool);
@@ -240,10 +264,10 @@ fn update(pool: *ConstPool, pt: Zcu.PerThread, user: User, index: ConstPool.Inde
 fn recordSignature(pool: *ConstPool, zcu: *const Zcu, index: Index, ty: Type) Allocator.Error!void {
     const gpa = zcu.comp.gpa;
     const sig = pool.signatureOf(zcu, ty);
-    pool.signatures.items[@intFromEnum(index)] = sig;
+    pool.signatures.items[@backingInt(index)] = sig;
     switch (sig) {
         .refused => |why| log.debug("const signature REFUSED ({t}) for pool index {d}", .{
-            why, @intFromEnum(index),
+            why, @backingInt(index),
         }),
         .complete => |hash| {
             const ty_ip = ty.toIntern();
@@ -251,12 +275,12 @@ fn recordSignature(pool: *ConstPool, zcu: *const Zcu, index: Index, ty: Type) Al
             if (gop.found_existing and gop.value_ptr.* != ty_ip) {
                 std.debug.panic(
                     "const signature collision: 0x{x:0>16} claimed by types {d} and {d}",
-                    .{ hash, @intFromEnum(gop.value_ptr.*), @intFromEnum(ty_ip) },
+                    .{ hash, @backingInt(gop.value_ptr.*), @backingInt(ty_ip) },
                 );
             }
             gop.value_ptr.* = ty_ip;
             log.debug("const signature 0x{x:0>16} pool index {d} type {d}", .{
-                hash, @intFromEnum(index), @intFromEnum(ty_ip),
+                hash, @backingInt(index), @backingInt(ty_ip),
             });
         },
     }
@@ -299,7 +323,7 @@ fn hashType(hasher: *std.hash.Wyhash, ty: Type, zcu: *const Zcu, depth: u8) bool
     switch (key) {
         // A named scalar IS its name. Ordinals are compile-time, so stable.
         .simple_type => |simple| {
-            std.hash.autoHash(hasher, @intFromEnum(simple));
+            std.hash.autoHash(hasher, @backingInt(simple));
             return true;
         },
         .int_type => |int| {
@@ -343,6 +367,7 @@ fn checkType(pool: *const ConstPool, ty: Type, zcu: *const Zcu) bool {
         .null,
         .error_set,
         .@"opaque",
+        .spirv,
         .frame,
         .@"anyframe",
         .enum_literal,
@@ -388,6 +413,7 @@ fn registerTypeDeps(pool: *ConstPool, root: Index, ty: Type, zcu: *const Zcu) Al
         .null,
         .error_set,
         .@"opaque",
+        .spirv,
         .frame,
         .@"anyframe",
         .enum_literal,
@@ -417,7 +443,7 @@ fn registerTypeDeps(pool: *ConstPool, root: Index, ty: Type, zcu: *const Zcu) Al
             errdefer comptime unreachable;
 
             const gop = pool.container_deps.getOrPutAssumeCapacity(ty.toIntern());
-            const entry: ContainerDepEntry.Index = @enumFromInt(pool.container_dep_entries.items.len);
+            const entry: ContainerDepEntry.Index = @fromBackingInt(@intCast(pool.container_dep_entries.items.len));
             pool.container_dep_entries.appendAssumeCapacity(.{
                 .next = if (gop.found_existing) gop.value_ptr.toOptional() else .none,
                 .depender = root,
@@ -432,6 +458,8 @@ const Allocator = std.mem.Allocator;
 /// Observable with `--debug-log const_pool` on a compiler built with `-Dlog`.
 const log = std.log.scoped(.const_pool);
 
+const dev = @import("../dev.zig");
 const InternPool = @import("../InternPool.zig");
+const link = @import("../link.zig");
 const Type = @import("../Type.zig");
 const Zcu = @import("../Zcu.zig");

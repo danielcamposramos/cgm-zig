@@ -686,7 +686,7 @@ fn writeIfDifferent(io: Io, dest: Io.Dir, gpa: Allocator, rel: []const u8, bytes
 fn writeManifest(io: Io, dest: Io.Dir, gpa: Allocator, rows: []const Row, mode: Mode, out_path: []const u8) !void {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(gpa);
-    try ap(gpa, &buf, 
+    try ap(gpa, &buf,
         "{{\n  \"renderer_version\": \"{s}\",\n  \"mode\": \"{s}\",\n  \"out\": \"{s}\",\n  \"files\": [\n",
         .{ renderer_version, @tagName(mode), out_path },
     );

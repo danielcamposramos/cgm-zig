@@ -72,7 +72,7 @@ pub fn resolve(b: *std.Build) ?Tree {
         .root_module = b.createModule(.{
             .root_source_file = b.path("tools/machine_tree.zig"),
             .target = b.graph.host,
-            .optimize = .ReleaseFast,
+            .optimize = .fast,
             .imports = &.{.{
                 // The line-map format is declared once, in the compiler's own
                 // module; the renderer writes through the same declaration the
@@ -81,7 +81,7 @@ pub fn resolve(b: *std.Build) ?Tree {
                 .module = b.createModule(.{
                     .root_source_file = b.path("src/LineMap.zig"),
                     .target = b.graph.host,
-                    .optimize = .ReleaseFast,
+                    .optimize = .fast,
                 }),
             }},
         }),

@@ -22,7 +22,7 @@
 const util = @import("util");
 
 const Point = struct {
-    pub fn helper() void {},
+    pub fn helper() void {}
 };
 
 pub fn main() void {

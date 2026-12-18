@@ -80,7 +80,7 @@ pub fn collect(gpa: Allocator, comp: *Compilation) Error!Ledger {
 
     // Keyed by module pointer: module identity is the pointer here, and the
     // fully qualified name is carried for the report.
-    var by_mod: std.AutoArrayHashMapUnmanaged(*@import("Package.zig").Module, Row) = .empty;
+    var by_mod: std.AutoArrayHashMapUnmanaged(*@import("Module.zig"), Row) = .empty;
     defer by_mod.deinit(gpa);
 
     var unattributed: u32 = 0;

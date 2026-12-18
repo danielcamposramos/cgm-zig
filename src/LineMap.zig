@@ -102,7 +102,7 @@ pub fn serialize(
     const header: Header = .{
         .magic = magic,
         .version = version,
-        .kind = @intFromEnum(kind),
+        .kind = @backingInt(kind),
         .source_path_len = @intCast(source_path.len),
         .line_count = @intCast(lines.len),
         .digest = digestOf(source_path, std.mem.sliceAsBytes(lines)),
@@ -151,7 +151,7 @@ pub fn parse(bytes: []const u8) Error!Map {
     if (digestOf(bytes[path_start..path_end], bytes[path_end..table_end]) != header.digest)
         return error.Corrupt;
     return .{
-        .kind = @enumFromInt(header.kind),
+        .kind = @fromBackingInt(header.kind),
         .source_path = bytes[path_start..path_end],
         .lines = std.mem.bytesAsSlice(u32, bytes[path_end..table_end]),
         .bytes = bytes,

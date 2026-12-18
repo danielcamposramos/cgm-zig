@@ -1031,11 +1031,11 @@ CONTROLS = [
     {
         "id": "C9P2-49",
         "rung": 2,
-        "desc": "switch payload/tag, catch/error, and errdefer captures (retained "
+        "desc": "switch payload/tag, catch/error, and wrapper captures (retained "
                 "correction 8): the remaining Scope.IdCat capture producers -- a "
                 "switch prong's payload and tag captures, a second prong's payload, a "
                 "catch error capture, an if-error's success and error captures, and an "
-                "errdefer capture -- all spelled `m`/`m2` beside a followed "
+                "outer catch capture -- all spelled `m`/`m2` beside a followed "
                 "same-spelling import. Every one is ignored under the same "
                 "zero-attribution rule, each through its own sidecar fact",
         "argv": ["ast-check", "--module-graph=graph.json", "--check-decls",
@@ -1271,7 +1271,7 @@ def preflight():
     for ctl in CONTROLS:
         for a in ctl["argv"]:
             if a.endswith((".zig", ".zon", ".json")):
-                referenced.add(a)
+                referenced.add(a.removeprefix("--module-graph="))
     for path in sorted(referenced):
         if path == "missing_on_disk.zig":
             check(not os.path.exists(os.path.join(FIXTURES, path)),
@@ -1429,7 +1429,7 @@ def preflight():
     check(cf2.count("const m = @import") == 1 and "_ = m.answer;" in cf2,
           "capture_forms2.zig must hold one function-local const import with a member "
           "access (C9P2-49's followed sibling)")
-    for form in ("|m, t|", "|m2|", "catch |m|", "else |m|", "errdefer |m|"):
+    for form in ("|m, t|", "|m2|", "catch |m|", "else |m|", "inner() catch |m|"):
         check(form in cf2, "capture_forms2.zig must hold the capture form %r "
               "(C9P2-49's exercised forms)" % form)
 
@@ -1549,7 +1549,7 @@ def preflight():
                    "AstGen.generate(",
                    "AstGen.generateWithIdentifierBindings(",
                    "std.testing.allocator",
-                   "Ast.parse(gpa, fixed_source, .zig)",
+                   "Ast.parse(gpa, fixed_source, .{ .mode = .zig })",
                    "IdentifierBindingCategory.local_constant",
                    "MemoryLeakDetected",
                    "pre-repair red receipt",

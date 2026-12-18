@@ -58,7 +58,7 @@ pub fn Keccak(comptime f: u11, comptime output_bits: u11, comptime default_delim
         st: State,
 
         /// The output length, in bytes.
-        pub const digest_length = std.math.divCeil(comptime_int, output_bits, 8) catch unreachable;
+        pub const digest_length: comptime_int = @divCeil(output_bits, 8);
         /// The block length, or rate, in bytes.
         pub const block_length = State.rate;
         /// The delimiter can be overwritten in the options.
@@ -85,6 +85,12 @@ pub fn Keccak(comptime f: u11, comptime output_bits: u11, comptime default_delim
         pub fn final(self: *Self, out: *[digest_length]u8) void {
             self.st.pad();
             self.st.squeeze(out[0..]);
+        }
+
+        pub fn finalResult(d: *Self) [digest_length]u8 {
+            var result: [digest_length]u8 = undefined;
+            d.final(&result);
+            return result;
         }
     };
 }
@@ -435,7 +441,7 @@ fn TupleHashLike(comptime security_level: u11, comptime default_delim: u8, compt
         pub fn squeeze(self: *Self, out: []u8) void {
             if (!self.xof_mode) {
                 const encoded_out_len = comptime NistLengthEncoding.encode(.right, 0);
-                self.update(encoded_out_len.slice());
+                self.cshaker.update(encoded_out_len.slice());
                 self.xof_mode = true;
             }
             self.cshaker.squeeze(out);
@@ -464,7 +470,7 @@ pub const NistLengthEncoding = enum {
     /// Encode a length according to NIST SP 800-185.
     pub fn encode(comptime encoding: NistLengthEncoding, len: usize) Length {
         const len_bits = @bitSizeOf(@TypeOf(len)) - @clz(len) + 3;
-        const len_bytes = std.math.divCeil(usize, len_bits, 8) catch unreachable;
+        const len_bytes = @divCeil(len_bits, 8);
 
         var res = Length{ .len = len_bytes + 1 };
         if (encoding == .right) {
@@ -543,7 +549,7 @@ test "sha3-256 streaming" {
 }
 
 test "sha3-256 aligned final" {
-    var block = [_]u8{0} ** Sha3_256.block_length;
+    var block: [Sha3_256.block_length]u8 = @splat(0);
     var out: [Sha3_256.digest_length]u8 = undefined;
 
     var h = Sha3_256.init(.{});
@@ -583,8 +589,6 @@ test "sha3-384 streaming" {
 }
 
 test "sha3-512 single" {
-    if (builtin.cpu.has(.riscv, .v) and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/zig/issues/25083
-
     const h1 = "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26";
     try htest.assertEqualHash(Sha3_512, h1, "");
     const h2 = "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0";
@@ -616,7 +620,7 @@ test "sha3-512 streaming" {
 }
 
 test "sha3-512 aligned final" {
-    var block = [_]u8{0} ** Sha3_512.block_length;
+    var block: [Sha3_512.block_length]u8 = @splat(0);
     var out: [Sha3_512.digest_length]u8 = undefined;
 
     var h = Sha3_512.init(.{});
@@ -766,6 +770,15 @@ test "TupleHash-128" {
     var out: [32]u8 = undefined;
     st.final(&out);
     try htest.assertEqual("3938d49ade8ec0f0c305ac63497b2d2e8b2f650714f9667cc41816b1c11ffd20", &out);
+}
+
+test "TupleHashXOF-128 as a XOF" {
+    var st = TupleHash128.init();
+    st.update(&.{ 0x00, 0x01, 0x02 });
+    st.update(&.{ 0x10, 0x11, 0x12, 0x13, 0x14, 0x15 });
+    var out: [32]u8 = undefined;
+    st.squeeze(&out);
+    try htest.assertEqual("2f103cd7c32320353495c68de1a8129245c6325f6f2a3d608d92179c96e68488", &out);
 }
 
 test "TupleHash-256" {

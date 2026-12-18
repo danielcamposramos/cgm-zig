@@ -75,7 +75,6 @@ const AstGen = std.zig.AstGen;
 const Color = std.zig.Color;
 const ErrorBundle = std.zig.ErrorBundle;
 const fatal = std.process.fatal;
-const introspect = @import("introspect.zig");
 
 /// The subset of `Compilation/EmitModuleGraph.zig`'s `Graph` schema that rungs 1, 2 and 4
 /// read. Deliberately not the full schema: `std.json`'s default `ignore_unknown_fields =
@@ -277,8 +276,7 @@ pub fn checkAgainstGraph(
         };
     }
 
-    var wip_errors: ErrorBundle.Wip = undefined;
-    try wip_errors.init(arena);
+    var wip_errors: ErrorBundle.Wip = try .init(arena);
     const result = try collectGraphViolations(arena, io, tree, zig_source_path, display_path, loaded, binding, &wip_errors);
     var had_error = result.had_error;
 
@@ -401,7 +399,7 @@ pub const ModuleBinding = struct {
     root_abs: []const u8 = "",
     /// The current process's cwd, resolved once for the whole invocation and reused by
     /// every per-file `sandboxCheck` call rather than re-fetched per file. Null iff
-    /// `introspect.getResolvedCwd` failed *and* `root_abs` did not itself need it (i.e.
+    /// `std.zig.getResolvedCwd` failed *and* `root_abs` did not itself need it (i.e.
     /// the graph's `root` was already absolute) -- carried through so a per-file sandbox
     /// check that turns out to need it (the checked file's own resolved import path is
     /// relative) can fail closed on that one site instead of guessing.
@@ -439,7 +437,7 @@ pub const AsModuleOutcome = union(enum) {
 /// first place).
 ///
 /// Also resolves the sandbox base here, once: `matched.root`, made absolute via
-/// `introspect.getResolvedCwd` when it is not already absolute. `EmitModuleGraph.zig`'s
+/// `std.zig.getResolvedCwd` when it is not already absolute. `EmitModuleGraph.zig`'s
 /// own doc comment records the caveat this inherits -- a `.none`-rooted `Package.Module`
 /// is rendered *relative to the compiler process's cwd at the time the graph was emitted*
 /// when that cwd is a prefix of the path, and absolute otherwise (`Compilation.zig`'s
@@ -533,7 +531,7 @@ pub fn resolveAsModule(arena: Allocator, io: Io, loaded: LoadedGraph, spec: []co
 
     // Fetched at most once, and only if actually needed below -- an absolute `root` never
     // needs it, matching this function's doc comment.
-    const cwd_abs: ?[]const u8 = introspect.getResolvedCwd(io, arena) catch null;
+    const cwd_abs: ?[]const u8 = std.zig.getResolvedCwd(io, arena) catch null;
     const root_abs: []const u8 = if (std.fs.path.isAbsolute(matched.root.?))
         try std.fs.path.resolve(arena, &.{matched.root.?})
     else if (cwd_abs) |c|
@@ -589,7 +587,7 @@ const SandboxOutcome = union(enum) {
 /// so an absolute operand was being resolved to a path *inside* the checked file's
 /// directory (and, on the rung-1 existence check alone, falsely reported missing for any
 /// absolute operand that does in fact exist on disk). The compiler's own resolution does
-/// reset: `discoverImport` -> `Compilation.Path.upJoin` -> `introspect.resolvePath` ->
+/// reset: `discoverImport` -> `Compilation.Path.upJoin` -> `std.zig.resolvePath` ->
 /// `std.fs.path.resolve`. This function restores that behavior at the one seam that feeds
 /// both checks, exactly as that review prescribed. This is the one rung-1-visible change
 /// integrating rung 4 makes, and it only changes output for inputs where the old output
@@ -623,7 +621,7 @@ fn sandboxCheck(arena: Allocator, binding: ModuleBinding, resolved: []const u8) 
         .outside => .{ .outside = abs },
         // Measured, not hypothetical: `std.fs.path.resolve(arena, &.{ "", "sub/x.zig" })`
         // returns "sub/x.zig" -- still relative. So an empty `cwd_abs` (the WASI class:
-        // `introspect.getResolvedCwd` returns "" there by contract) leaves `abs` relative,
+        // `std.zig.getResolvedCwd` returns "" there by contract) leaves `abs` relative,
         // and a lexical prefix comparison between a relative path and a root cannot mean
         // containment. Say so, rather than return whichever verdict the bytes happen to
         // produce.
@@ -661,7 +659,7 @@ const WithinRoot = enum { inside, outside, undecidable };
 ///     Then the byte after the shared prefix is the first byte of the child's own first
 ///     component, never a separator, so EVERY child was reported outside -- a false
 ///     violation on every import in such a module.
-///   * root is "" (the WASI class -- `introspect.getResolvedCwd` returns "" there). Then
+///   * root is "" (the WASI class -- `std.zig.getResolvedCwd` returns "" there). Then
 ///     `startsWith` is vacuously true and `child_abs[0]` is the leading separator, so
 ///     EVERY absolute child was reported inside -- a false pass, the worse direction.
 ///
@@ -760,7 +758,7 @@ pub fn collectGraphViolations(
     const node_count: u32 = @intCast(tree.nodes.len);
     var node_idx: u32 = 0;
     while (node_idx < node_count) : (node_idx += 1) {
-        const node: Ast.Node.Index = @enumFromInt(node_idx);
+        const node: Ast.Node.Index = @fromBackingInt(node_idx);
         switch (tree.nodeTag(node)) {
             .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {},
             else => continue,
@@ -1205,7 +1203,7 @@ pub const GraphBaseOutcome = union(enum) {
 /// here, instead of every named module silently reporting `target_unreadable` and the
 /// operator concluding their graph was wrong when in fact the checker had no base.
 pub fn resolveGraphBase(arena: Allocator, io: Io) Allocator.Error!GraphBaseOutcome {
-    const cwd = introspect.getResolvedCwd(io, arena) catch |err| return .{ .err = try std.fmt.allocPrint(
+    const cwd = std.zig.getResolvedCwd(io, arena) catch |err| return .{ .err = try std.fmt.allocPrint(
         arena,
         "--check-decls cannot resolve module roots: the module graph records each module's root relative to the directory the graph was EMITTED from (Compilation.zig's Path.Formatter/absToCwdRelative), so this process's own working directory is the base they must be joined against -- and it could not be resolved ({t}). Refusing rather than guessing a base, which would report every named module's target as unreadable and blame the graph",
         .{err},
@@ -1583,7 +1581,7 @@ pub fn checkDeclExistence(
         var scan_idx: u32 = 0;
         const total: u32 = @intCast(tree.nodes.len);
         while (scan_idx < total) : (scan_idx += 1) {
-            const node: Ast.Node.Index = @enumFromInt(scan_idx);
+            const node: Ast.Node.Index = @fromBackingInt(scan_idx);
             switch (tree.nodeTag(node)) {
                 .simple_var_decl, .global_var_decl, .local_var_decl, .aligned_var_decl => {},
                 else => continue,
@@ -1636,7 +1634,7 @@ pub fn checkDeclExistence(
     {
         var scan_idx: u32 = 0;
         while (scan_idx < node_count) : (scan_idx += 1) {
-            const node: Ast.Node.Index = @enumFromInt(scan_idx);
+            const node: Ast.Node.Index = @fromBackingInt(scan_idx);
             var call_buf: [1]Ast.Node.Index = undefined;
             const call = tree.fullCall(&call_buf, node) orelse continue;
             if (tree.nodeTag(call.ast.fn_expr) != .field_access) continue;
@@ -1652,7 +1650,7 @@ pub fn checkDeclExistence(
     // is a callee, how many arguments it was given), never an ownership claim.
     var node_idx: u32 = 0;
     while (node_idx < node_count) : (node_idx += 1) {
-        const node: Ast.Node.Index = @enumFromInt(node_idx);
+        const node: Ast.Node.Index = @fromBackingInt(node_idx);
         if (tree.nodeTag(node) != .field_access) continue;
         const lhs, const member_tok = tree.nodeData(node).node_and_token;
         const member_name = tree.tokenSlice(member_tok);
@@ -2016,7 +2014,7 @@ fn resolveTarget(arena: Allocator, io: Io, resolved_path: []const u8, is_zon: bo
     var read_buffer: [4096]u8 = undefined;
     var file_reader: Io.File.Reader = f.reader(io, &read_buffer);
     const source = std.zig.readSourceFileToEndAlloc(arena, &file_reader) catch return .unreadable;
-    const tree = Ast.parse(arena, source, .zig) catch return .unreadable;
+    const tree = Ast.parse(arena, source, .{ .mode = .zig }) catch return .unreadable;
     if (tree.errors.len != 0) return .unreadable;
 
     for (tree.rootDecls()) |decl| {

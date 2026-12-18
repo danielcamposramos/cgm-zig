@@ -31,13 +31,13 @@
 //!
 //! At "Site A" in `Compilation.create`, immediately after `pt.populateModuleRootTable()`
 //! returns: `zcu.module_roots` holds every module and no analysis has run. One O(V+E)
-//! walk over `Package.Module.deps`, into the compilation's arena, never touched again.
+//! walk over `Module.deps`, into the compilation's arena, never touched again.
 //! `EmitModuleGraph.buildJson` already walks the same structure at the same instant.
 //!
 //! ## Two approximations, declared rather than hidden
 //!
 //! 1. **The implicit `std` edge is included; `builtin` and `root` are not.**
-//!    `Package.Module.deps` deliberately omits all three (`Package/Module.zig:9-14`).
+//!    `Module.deps` deliberately omits all three (`Module.zig:9-14`).
 //!    `std` is added back because it is a real, universal dependency and
 //!    `zcu.std_mod` names it unambiguously. `builtin` is not, because a `builtin` module
 //!    has no dependencies of its own: adding those edges cannot change any other module's
@@ -57,8 +57,7 @@ const ModuleRanking = @This();
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Zcu = @import("../Zcu.zig");
-const Package = @import("../Package.zig");
-const Module = Package.Module;
+const Module = @import("../Module.zig");
 
 /// Composition position of one module. Eight bytes, arena-allocated, immutable after
 /// `build` returns.
@@ -67,7 +66,7 @@ pub const Rank = struct {
     /// depth is the composition order the charter names: everything at depth `d` is
     /// built out of things at depths below `d`.
     depth: u32,
-    /// In-degree — how many modules depend on this one. `Package.Module.deps` is
+    /// In-degree — how many modules depend on this one. `Module.deps` is
     /// out-edges only and nothing in the compiler inverts it, so this table is genuinely
     /// new state.
     fan_in: u32,

@@ -124,7 +124,7 @@ fn locateLocalImportUse(tree: Ast) !struct {
     var use_node: ?Ast.Node.Index = null;
     var decl_token: ?Ast.TokenIndex = null;
     for (0..tree.nodes.len) |i| {
-        const node: Ast.Node.Index = @enumFromInt(i);
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
         switch (tree.nodeTag(node)) {
             .identifier => {
                 const tok = tree.nodeMainToken(node);
@@ -160,7 +160,7 @@ test "C9P2-53: generate survives every injected allocation failure" {
     // injected-allocator loop; the tree's lifetime ends at this scope's
     // `deinit`, after both of the helper's loops have finished.
     const gpa = std.testing.allocator;
-    var tree = try Ast.parse(gpa, fixed_source, .zig);
+    var tree = try Ast.parse(gpa, fixed_source, .{ .mode = .zig });
     defer tree.deinit(gpa);
 
     try std.testing.checkAllAllocationFailures(gpa, c9p2_53OrdinaryGeneration, .{tree});
@@ -170,7 +170,7 @@ test "C9P2-53: generateWithIdentifierBindings survives every injected allocation
     // Same parse-once discipline as the ordinary test; the located node and
     // declaration token are indices of this same tree and outlive the loop.
     const gpa = std.testing.allocator;
-    var tree = try Ast.parse(gpa, fixed_source, .zig);
+    var tree = try Ast.parse(gpa, fixed_source, .{ .mode = .zig });
     defer tree.deinit(gpa);
 
     const located = try locateLocalImportUse(tree);

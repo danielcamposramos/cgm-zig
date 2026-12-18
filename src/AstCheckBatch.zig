@@ -385,7 +385,7 @@ fn checkOneFile(
     };
 
     const mode = resolveMode(force_zon, path);
-    const tree = try Ast.parse(child_arena, source, mode);
+    const tree = try Ast.parse(child_arena, source, .{ .mode = mode });
 
     return switch (mode) {
         .zig => checkZigFile(arena, child_arena, io, tree, source, path, color, loaded_graph, binding, check_decls, graph_base, want_json),
@@ -471,8 +471,7 @@ fn checkZigFile(
     const zir = if (generated) |*g| g.zir else try AstGen.generate(child_arena, tree);
 
     if (zir.hasCompileErrors()) {
-        var wip_errors: ErrorBundle.Wip = undefined;
-        try wip_errors.init(child_arena);
+        var wip_errors: ErrorBundle.Wip = try .init(child_arena);
         try wip_errors.addZirErrorMessages(zir, tree, source, path);
         const bundle = try wip_errors.toOwnedBundle("");
 
@@ -490,8 +489,7 @@ fn checkZigFile(
     }
 
     if (loaded_graph) |loaded| {
-        var wip_errors: ErrorBundle.Wip = undefined;
-        try wip_errors.init(child_arena);
+        var wip_errors: ErrorBundle.Wip = try .init(child_arena);
         // `zig_source_path` and `display_path` are the same value here, exactly as they are
         // at the single-file call site once `zig_source_path.?` is known non-null (see
         // `cmdAstCheck`): every batch entry is a real path, never stdin.
@@ -595,8 +593,7 @@ fn checkZonFile(
     const graph_check: ?[]const u8 = if (graph_requested) "not_applicable_zon" else null;
 
     if (zoir.hasCompileErrors()) {
-        var wip_errors: ErrorBundle.Wip = undefined;
-        try wip_errors.init(child_arena);
+        var wip_errors: ErrorBundle.Wip = try .init(child_arena);
         try wip_errors.addZoirErrorMessages(zoir, tree, source, path);
         const bundle = try wip_errors.toOwnedBundle("");
 

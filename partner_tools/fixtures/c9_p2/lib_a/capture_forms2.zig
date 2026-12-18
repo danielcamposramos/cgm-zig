@@ -12,7 +12,7 @@
 //!   * `mightFailPoint() catch |m|` -- catch (error) capture;
 //!   * `if (mightFailPoint()) |m| ... else |m|` -- the success payload and
 //!     the error capture of the if-error form, one spelling twice;
-//!   * `errdefer |m|` -- the errdefer error capture.
+//!   * a wrapper handling errors with `catch |m|` per the Zig 0.17 migration.
 //! Expected, `--check-decls`: "import sites seen 2: validated 2 (file 0,
 //! named 2)" (root util + importer's local util), "member refs seen 2:
 //! validated 2" (root util.answer + importer's m.answer), "direct calls seen
@@ -73,9 +73,12 @@ pub fn if_err_cap() void {
     }
 }
 
-pub fn errdefer_cap() E!void {
-    errdefer |m| {
+pub fn wrapper_cap() void {
+    inner() catch |m| {
         _ = m.helper;
     };
-    return;
+}
+
+fn inner() E!void {
+    return error.Boom;
 }
