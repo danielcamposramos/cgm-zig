@@ -7,17 +7,47 @@ const Id = std.Thread.Id;
 const expect = std.testing.expect;
 
 const Gate = struct {
-    caller: Id,
+    caller: Id = undefined,
     started: Io.Event = .unset,
     release: Io.Event = .unset,
     owner: Id = undefined,
+    canceled: bool = false,
+    group: Io.Group = .init,
+    pending: ?Io.Future(void) = null,
+
+    fn start(g: *Gate, io: Io, order: Order, form: Choice) !void {
+        g.caller = std.Thread.getCurrentId();
+        switch (form) {
+            .future => g.pending = switch (order) {
+                .bulk_first => io.async(hold, .{ g, io }),
+                .concurrent_first => try io.concurrent(hold, .{ g, io }),
+            },
+            .group => switch (order) {
+                .bulk_first => g.group.async(io, hold, .{ g, io }),
+                .concurrent_first => try g.group.concurrent(io, hold, .{ g, io }),
+            },
+        }
+        g.started.waitUncancelable(io);
+    }
 
     fn hold(g: *Gate, io: Io) void {
         g.owner = std.Thread.getCurrentId();
         const inline_call = g.owner == g.caller;
         g.started.set(io);
         // A bad admission must fail the assertion without blocking the caller.
-        if (!inline_call) g.release.waitUncancelable(io);
+        if (inline_call) return;
+        g.release.wait(io) catch {
+            g.canceled = true;
+        };
+    }
+
+    fn finish(g: *Gate, io: Io) void {
+        g.release.set(io);
+        if (g.pending) |*task| task.await(io) else g.group.await(io) catch unreachable;
+    }
+
+    fn cancel(g: *Gate, io: Io) void {
+        if (g.pending) |*task| task.cancel(io) else g.group.cancel(io);
     }
 };
 
@@ -36,24 +66,9 @@ fn probe(order: Order, first: Choice, second: Choice, reserve: usize) !bool {
     });
     defer pool.deinit();
     const io = pool.io();
-    var gate = Gate{ .caller = std.Thread.getCurrentId() };
-    var group: Io.Group = .init;
-    var pending: ?Io.Future(void) = null;
-    switch (first) {
-        .future => pending = switch (order) {
-            .bulk_first => io.async(Gate.hold, .{ &gate, io }),
-            .concurrent_first => try io.concurrent(Gate.hold, .{ &gate, io }),
-        },
-        .group => switch (order) {
-            .bulk_first => group.async(io, Gate.hold, .{ &gate, io }),
-            .concurrent_first => try group.concurrent(io, Gate.hold, .{ &gate, io }),
-        },
-    }
-    defer {
-        gate.release.set(io);
-        if (pending) |*task| task.await(io) else group.await(io) catch unreachable;
-    }
-    gate.started.waitUncancelable(io);
+    var gate: Gate = .{};
+    try gate.start(io, order, first);
+    defer gate.finish(io);
     try expect(gate.owner != gate.caller);
 
     var owner: Id = undefined;
@@ -104,4 +119,47 @@ test "threaded reserve preserves zero and saturation" {
     try exercise(.concurrent_first, 0, true);
     try exercise(.concurrent_first, 2, false);
     try exercise(.concurrent_first, 3, false);
+}
+
+fn cancelPair(first: Choice, second: Choice) !void {
+    var pool = Io.Threaded.init(std.testing.allocator, .{
+        .async_limit = .limited(2),
+        .concurrent_limit = .limited(2),
+        .concurrent_reserve = 1,
+    });
+    // Deinit joins both workers and asserts that both counters returned to zero.
+    defer pool.deinit();
+    const io = pool.io();
+    var a: Gate = .{};
+    var b: Gate = .{};
+    try a.start(io, .concurrent_first, first);
+    errdefer a.cancel(io);
+    try expect(a.owner != a.caller);
+    try b.start(io, .bulk_first, second);
+    errdefer b.cancel(io);
+    try expect(b.owner != b.caller and b.owner != a.owner);
+
+    // A rejected submission must leave the occupied slots unchanged.
+    var id: Id = undefined;
+    if (io.concurrent(record, .{&id})) |job| {
+        var extra = job;
+        extra.await(io);
+        return error.UnexpectedWorker;
+    } else |err| try std.testing.expectEqual(error.ConcurrencyUnavailable, err);
+    var group: Io.Group = .init;
+    defer group.cancel(io);
+    try std.testing.expectError(error.ConcurrencyUnavailable, group.concurrent(io, record, .{&id}));
+
+    pool.setAsyncLimit(.limited(0));
+    a.cancel(io);
+    b.cancel(io);
+    try expect(a.canceled and b.canceled);
+}
+
+test "threaded reserve survives rejected submissions, a shrinking limit and cancellation" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const forms = std.enums.values(Choice);
+    for (forms) |first| {
+        for (forms) |second| try cancelPair(first, second);
+    }
 }
